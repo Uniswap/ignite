@@ -184,6 +184,20 @@ export function missingConfigEnvVar(stderr: string): string | undefined {
   return stderr.match(/environment variable `([A-Za-z_][A-Za-z0-9_]*)` not found/)?.[1];
 }
 
+export function standardJsonUsesPlaceholder(standardJsonInput: unknown, placeholders: string[]): boolean {
+  return placeholders.length > 0 && JSON.stringify(standardJsonInput).includes(CONFIG_ENV_PLACEHOLDER);
+}
+
+// The first "Error:" line forge prints, without ANSI colors, capped for display.
+export function forgeErrorLine(stderr: string): string | undefined {
+  const line = stderr
+    .replace(/\u001b\[[0-9;]*m/g, "")
+    .split("\n")
+    .map((entry) => entry.trim())
+    .find((entry) => entry.startsWith("Error:"));
+  return line ? line.slice(0, 300) : undefined;
+}
+
 type ExecForge = (args: string[], env: Record<string, string>) => ReturnType<typeof execCommand>;
 const execForge: ExecForge = (args, env) => execCommand("forge", args, "/workspace", { env });
 
@@ -560,8 +574,9 @@ export class FoundryPlugin extends CompilerPlugin {
 
       const { result: command, placeholders } = await runWithConfigEnvPlaceholders(verifyArgs);
       if (!command.success) {
+        const forgeError = forgeErrorLine(String(command.error?.details?.stderr ?? ""));
         return bundleUnavailable(
-          `Failed to obtain standard JSON input for ${contractIdentifier}`,
+          `Failed to obtain standard JSON input for ${contractIdentifier}${forgeError ? ` (${forgeError})` : ""}${placeholders.length ? `; placeholders for ${placeholders.join(", ")}` : ""}`,
           { ...command.error?.details, ...(placeholders.length ? { placeholders } : {}) },
         );
       }
@@ -573,7 +588,7 @@ export class FoundryPlugin extends CompilerPlugin {
         );
       }
       // A placeholder may only stand in for config the bundle never reads.
-      if (placeholders.length && JSON.stringify(standardJsonInput).includes(CONFIG_ENV_PLACEHOLDER)) {
+      if (standardJsonUsesPlaceholder(standardJsonInput, placeholders)) {
         return bundleUnavailable(
           `Standard JSON input for ${contractIdentifier} depends on unset environment variables`,
           { placeholders },

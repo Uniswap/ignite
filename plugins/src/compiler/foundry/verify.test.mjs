@@ -3,7 +3,7 @@ import test from 'node:test';
 
 // Avoid invoking the CLI entrypoint while importing the built helper.
 process.env.IGNITE_PLUGIN_BUILD = 'true';
-const { CONFIG_ENV_PLACEHOLDER, foundryCacheProfile, foundryVerifyArgs, missingConfigEnvVar, runWithConfigEnvPlaceholders, standardJsonSettingsMismatches } = await import('./dist/index.js');
+const { CONFIG_ENV_PLACEHOLDER, forgeErrorLine, standardJsonUsesPlaceholder, foundryCacheProfile, foundryVerifyArgs, missingConfigEnvVar, runWithConfigEnvPlaceholders, standardJsonSettingsMismatches } = await import('./dist/index.js');
 
 function artifact(settings, version = '0.8.26+commit.8a97fa7a') {
   return {
@@ -112,4 +112,16 @@ test('gives up after a bounded number of distinct placeholders', async () => {
   assert.equal(result.success, false);
   assert.equal(placeholders.length, 16);
   assert.equal(calls, 17);
+});
+
+test('refuses standard JSON input that carries a config placeholder', () => {
+  assert.equal(standardJsonUsesPlaceholder({ settings: { libraries: { 'src/L.sol': { L: CONFIG_ENV_PLACEHOLDER } } } }, ['LIB']), true);
+  assert.equal(standardJsonUsesPlaceholder({ settings: {} }, ['TENDERLY_ACCESS_KEY']), false);
+  assert.equal(standardJsonUsesPlaceholder({ settings: { note: CONFIG_ENV_PLACEHOLDER } }, []), false);
+});
+
+test('extracts the forge error line for the bundle failure message', () => {
+  const stderr = '\u001b[2m2026\u001b[0m \u001b[31mERROR\u001b[0m sources: missing\nError: \u001b[31mcompilation profile `v9` not found\u001b[0m\n\nContext:';
+  assert.equal(forgeErrorLine(stderr), 'Error: compilation profile `v9` not found');
+  assert.equal(forgeErrorLine('warning only'), undefined);
 });
