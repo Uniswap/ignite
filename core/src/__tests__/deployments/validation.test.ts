@@ -466,6 +466,8 @@ describe('validatePlan', () => {
       ok: false,
       blocking: false,
       code: 'VERIFICATION_BUNDLE_UNAVAILABLE',
+      message: expect.stringContaining('creation mismatch'),
+      details: { contracts: [{ contractId: 'token', error: 'creation mismatch' }] },
     });
     expect(result.report.chains['1'].args.ok).toBe(true);
   });
@@ -495,6 +497,8 @@ describe('validatePlan', () => {
       ok: false,
       blocking: true,
       code: 'VERIFICATION_BUNDLE_UNAVAILABLE',
+      message: expect.stringContaining('creation mismatch'),
+      details: { contracts: [{ contractId: 'token', error: 'creation mismatch' }] },
     });
   });
 

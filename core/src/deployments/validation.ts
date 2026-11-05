@@ -522,11 +522,27 @@ async function validateVerification(
   const missing = plan.contracts.filter(
     (contract) => !('bundleHash' in (bundles[contract.id] ?? {}))
   );
+  // Name each contract and its capture error: a bare "unavailable" hides
+  // which artifact failed and why (for example a compiler-profile mismatch).
+  const missingDetails = {
+    contracts: missing.map((contract) => {
+      const result = bundles[contract.id];
+      return {
+        contractId: contract.id,
+        contractName: contract.contractName,
+        error: result && 'error' in result ? result.error : 'Bundle was not captured',
+      };
+    }),
+  };
+  const missingSummary = missingDetails.contracts
+    .map((entry) => `${entry.contractName}: ${entry.error}`)
+    .join('; ');
   if (selectedIds.length === 0) {
     return missing.length
       ? warning(
           'VERIFICATION_BUNDLE_UNAVAILABLE',
-          'Verification bundles are unavailable; no explorers are selected'
+          `Verification bundles are unavailable (${missingSummary}); no explorers are selected`,
+          missingDetails
         )
       : success('No explorers selected for verification');
   }
@@ -577,7 +593,8 @@ async function validateVerification(
   if (missing.length)
     return failure(
       'VERIFICATION_BUNDLE_UNAVAILABLE',
-      'A verification bundle could not be captured'
+      `A verification bundle could not be captured (${missingSummary})`,
+      missingDetails
     );
   targets[key] = selected.map((entry) => ({
     entryId: entry!.id,

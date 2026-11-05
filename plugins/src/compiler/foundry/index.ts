@@ -101,6 +101,95 @@ export function foundryContractIdentifier(
   return `${sourcePath}:${contractName}`;
 }
 
+interface FoundryFilesCache {
+  files?: Record<string, { artifacts?: Record<string, Record<string, Record<string, { path?: string }>>> }>;
+}
+
+// Foundry names an artifact Contract.json even when compilation_restrictions
+// route its only build through a non-default profile, so the filename alone
+// cannot name the profile. The files cache records it per artifact path.
+export function foundryCacheProfile(
+  cache: FoundryFilesCache | null | undefined,
+  artifactPath: string,
+  sourcePath: string,
+  contractName: string,
+): string | undefined {
+  const byVersion = cache?.files?.[sourcePath]?.artifacts?.[contractName] ?? {};
+  for (const byProfile of Object.values(byVersion)) {
+    for (const [profile, entry] of Object.entries(byProfile ?? {})) {
+      if (entry?.path && (artifactPath === entry.path || artifactPath.endsWith(`/${entry.path}`))) return profile;
+    }
+  }
+  return undefined;
+}
+
+// Repos with additional_compiler_profiles compile one source under several
+// settings. Name the artifact's own profile and compiler so forge rebuilds the
+// standard JSON input from the settings that produced these bytes.
+export function foundryVerifyArgs(
+  artifactPath: string,
+  artifact: FoundryArtifact,
+  cache?: FoundryFilesCache | null,
+): string[] | null {
+  const contractIdentifier = foundryContractIdentifier(artifact);
+  const solcVersion = artifact.metadata?.compiler?.version;
+  if (!contractIdentifier || !solcVersion) return null;
+  const [sourcePath, contractName] = contractIdentifier.split(/:(?=[^:]+$)/);
+  const profile =
+    foundryCacheProfile(cache, artifactPath, sourcePath, contractName) ??
+    parseFoundryArtifactVariant(artifactPath, sourcePath, contractName)?.profile;
+  return [
+    "verify-contract",
+    "0x0000000000000000000000000000000000000000",
+    contractIdentifier,
+    "--show-standard-json-input",
+    "--compiler-version",
+    withVersionPrefix(solcVersion),
+    ...(profile ? ["--compilation-profile", profile] : []),
+  ];
+}
+
+// A bundle built from the wrong settings fails explorer verification with a
+// bytecode mismatch long after the deploy; refuse it here instead.
+export function standardJsonSettingsMismatches(
+  artifact: FoundryArtifact,
+  standardJsonInput: unknown,
+): string[] {
+  const expected = artifact.metadata?.settings;
+  const actual = (standardJsonInput as { settings?: { optimizer?: { enabled?: boolean; runs?: number }; evmVersion?: string; viaIR?: boolean } } | null)?.settings;
+  if (!expected) return [];
+  const pairs: Array<[string, unknown, unknown]> = [
+    ["optimizer.enabled", expected.optimizer?.enabled ?? false, actual?.optimizer?.enabled ?? false],
+    ["optimizer.runs", expected.optimizer?.enabled ? expected.optimizer.runs : undefined, expected.optimizer?.enabled ? actual?.optimizer?.runs : undefined],
+    ["viaIR", expected.viaIR ?? false, actual?.viaIR ?? false],
+    ["evmVersion", expected.evmVersion, expected.evmVersion === undefined ? undefined : actual?.evmVersion],
+  ];
+  return pairs
+    .filter(([, want, got]) => want !== got)
+    .map(([field, want, got]) => `${field}: artifact ${String(want)}, standard JSON ${String(got)}`);
+}
+
+// foundry.toml may interpolate ${VAR} in [etherscan] or [rpc_endpoints] (for
+// example deploy-time API keys). Forge resolves the whole config before
+// printing standard JSON input and aborts on any unset variable, although
+// the bundle never uses those values. Fill each missing one with a
+// placeholder and retry, bounded so a misparse cannot loop.
+const MAX_CONFIG_ENV_PLACEHOLDERS = 16;
+export function missingConfigEnvVar(stderr: string): string | undefined {
+  return stderr.match(/environment variable `([A-Za-z_][A-Za-z0-9_]*)` not found/)?.[1];
+}
+
+async function runWithConfigEnvPlaceholders(args: string[]) {
+  const env: Record<string, string> = {};
+  for (let attempt = 0; ; attempt += 1) {
+    const result = await execCommand("forge", args, "/workspace", { env });
+    if (result.success || attempt >= MAX_CONFIG_ENV_PLACEHOLDERS) return result;
+    const missing = missingConfigEnvVar(String(result.error?.details?.stderr ?? ""));
+    if (!missing || missing in env) return result;
+    env[missing] = "ignite-placeholder";
+  }
+}
+
 export function parseFoundryStandardJsonInput(stdout: string): unknown | null {
   try {
     return JSON.parse(stdout);
@@ -446,22 +535,17 @@ export class FoundryPlugin extends CompilerPlugin {
       const contractIdentifier = foundryContractIdentifier(artifact);
       const solcVersion = artifact.metadata?.compiler?.version;
       const creationCode = artifact.bytecode?.object;
-      if (!contractIdentifier || !solcVersion || !creationCode) {
+      const cache = await readJsonFile<FoundryFilesCache>(
+        join("/workspace", "cache", "solidity-files-cache.json"),
+      );
+      const verifyArgs = foundryVerifyArgs(options.artifactPath, artifact, cache);
+      if (!contractIdentifier || !solcVersion || !creationCode || !verifyArgs) {
         return bundleUnavailable(
           `Artifact does not contain verification bundle metadata: ${options.artifactPath}`,
         );
       }
 
-      const command = await execCommand(
-        "forge",
-        [
-          "verify-contract",
-          "0x0000000000000000000000000000000000000000",
-          contractIdentifier,
-          "--show-standard-json-input",
-        ],
-        "/workspace",
-      );
+      const command = await runWithConfigEnvPlaceholders(verifyArgs);
       if (!command.success) {
         return bundleUnavailable(
           `Failed to obtain standard JSON input for ${contractIdentifier}`,
@@ -473,6 +557,13 @@ export class FoundryPlugin extends CompilerPlugin {
       if (!standardJsonInput) {
         return bundleUnavailable(
           `Forge returned invalid standard JSON input for ${contractIdentifier}`,
+        );
+      }
+      const mismatches = standardJsonSettingsMismatches(artifact, standardJsonInput);
+      if (mismatches.length > 0) {
+        return bundleUnavailable(
+          `Standard JSON input for ${contractIdentifier} does not match the artifact's compiler settings`,
+          { artifactPath: options.artifactPath, mismatches },
         );
       }
 
