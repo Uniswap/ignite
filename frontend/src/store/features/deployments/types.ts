@@ -46,7 +46,7 @@ export interface DraftCallStep {
   targetPerChain?: Record<string, CallTarget>;
   signature?: string;
   payable?: boolean;
-  // Raw calldata sent verbatim; mutually exclusive with signature and args.
+  // Exclusive of RAW_CALL_DATA_EXCLUSIVE_FIELDS (enforced by the plan schema).
   data?: Hex;
   args?: ArgValues;
   argsPerChain?: Record<string, Partial<ArgValues>>;

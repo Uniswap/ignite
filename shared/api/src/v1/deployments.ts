@@ -255,6 +255,11 @@ export const RawCallDataSchema = z.string()
   .max(2 + 2 * MAX_RAW_CALL_DATA_BYTES, `data must not exceed ${MAX_RAW_CALL_DATA_BYTES} bytes`)
   .regex(/^0x(?:[0-9a-fA-F]{2})+$/, 'data must be non-empty, even-length hex') as z.ZodType<Hex>;
 export const RAW_CALL_DATA_EXCLUSIVE_FIELDS = ['signature', 'payable', 'args', 'argsPerChain'] as const;
+export function rawCallDataIssues(step: { data?: unknown } & Partial<Record<(typeof RAW_CALL_DATA_EXCLUSIVE_FIELDS)[number], unknown>>, ctx: z.RefinementCtx): void {
+  if (step.data === undefined) return;
+  for (const field of RAW_CALL_DATA_EXCLUSIVE_FIELDS)
+    if (step[field] !== undefined) ctx.addIssue({ code: 'custom', message: `data is mutually exclusive with ${field}`, path: [field] });
+}
 
 export const CallStepSchema = z.object({
   id: z.string().min(1), kind: z.literal('call'), target: CallTargetSchema,
@@ -262,9 +267,7 @@ export const CallStepSchema = z.object({
   args: ArgValuesSchema.optional(), argsPerChain: z.record(ChainIdKeySchema, ArgValuesSchema).optional(), data: RawCallDataSchema.optional(), value: DecimalStringSchema.optional(), valuePerChain: z.record(ChainIdKeySchema, DecimalStringSchema).optional(),
   gasOverrides: GasOverridesSchema.optional(), gasOverridesPerChain: z.record(ChainIdKeySchema, GasOverridesSchema.partial()).optional(), signerOverride: SignerCascadeSchema.optional(),
 }).superRefine((step, ctx) => {
-  if (step.data !== undefined)
-    for (const field of RAW_CALL_DATA_EXCLUSIVE_FIELDS)
-      if (step[field] !== undefined) ctx.addIssue({ code: 'custom', message: `data is mutually exclusive with ${field}`, path: [field] });
+  rawCallDataIssues(step, ctx);
   if ((step.value !== undefined || step.valuePerChain !== undefined) && step.signature !== undefined && step.payable !== true)
     ctx.addIssue({ code: 'custom', message: 'call value requires payable: true when signature is present', path: ['payable'] });
 }) satisfies z.ZodType<CallStep>;
@@ -1221,7 +1224,7 @@ export interface DeploymentArtifact {
         unresolvedTx?: { txHash?: Hex; note?: string };
         strategy?: { kind: 'create' | 'create2' | 'plugin'; pluginId?: string; salt?: Hex32; predictedAddress?: Hex; notes?: string[] };
         libraries?: Array<{ key: string; address: Hex; source: 'literal' | { stepId: string } }>;
-        call?: { target: Hex; targetSource: 'literal' | { stepId: string }; signature?: string; dataHash?: Hex32 };
+        call?: { target: Hex; targetSource: 'literal' | { stepId: string }; signature?: string };
         pointers?: Array<{ path: string; stepId: string; address: Hex; source?: 'step' | 'suggestion' | 'manual'; via?: string }>;
         proxy?: { implementation: Hex; admin?: Hex; initialOwner?: Hex; contractType: { pluginId: string; versionLabel: string } };
         attempts: DeploymentArtifactAttempt[];
@@ -1397,7 +1400,7 @@ export const DeploymentArtifactSchema = z.object({
             .optional(),
           strategy: z.object({ kind: z.enum(['create', 'create2', 'plugin']), pluginId: z.string().min(1).optional(), salt: Hex32Schema.optional(), predictedAddress: AddressSchema.optional(), notes: z.array(z.string().max(256)).max(8).optional() }).optional(),
           libraries: z.array(z.object({ key: z.string().min(1), address: AddressSchema, source: z.union([z.literal('literal'), z.object({ stepId: z.string().min(1) })]) })).optional(),
-          call: z.object({ target: AddressSchema, targetSource: z.union([z.literal('literal'), z.object({ stepId: z.string().min(1) })]), signature: z.string().min(1).optional(), dataHash: Hex32Schema.optional() }).optional(),
+          call: z.object({ target: AddressSchema, targetSource: z.union([z.literal('literal'), z.object({ stepId: z.string().min(1) })]), signature: z.string().min(1).optional() }).optional(),
           pointers: z.array(z.object({ path: z.string().min(1), stepId: z.string().min(1), address: AddressSchema, source: z.enum(['step', 'suggestion', 'manual']).optional(), via: z.string().max(256).optional() })).optional(),
           proxy: z.object({ implementation: AddressSchema, admin: AddressSchema.optional(), initialOwner: AddressSchema.optional(), contractType: z.object({ pluginId: z.string().min(1), versionLabel: z.string().min(1) }) }).optional(),
           attempts: z.array(DeploymentArtifactAttemptSchema),

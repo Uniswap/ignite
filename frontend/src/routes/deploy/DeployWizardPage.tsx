@@ -16,7 +16,7 @@ import ChainsStep from './steps/ChainsStep';
 import ExplorersStep from './steps/ExplorersStep';
 import SignersStep from './steps/SignersStep';
 import StepsStep from './steps/StepsStep';
-import ReviewStep from './steps/ReviewStep';
+import ReviewStep, { workflowStepLabels } from './steps/ReviewStep';
 import { planFromDraft } from './planFromDraft';
 import type { ExplorerEntry } from '@ignite/api';
 import { replaceIdsForDisplay } from '../../utils/displayText';
@@ -145,18 +145,7 @@ export default function DeployWizardPage() {
     draft.contracts.every(
       (contract) => artifactEntries[contract.id]?.status === 'ready'
     );
-  const stepLabels = Object.fromEntries(
-    draft.steps.map((draftStep, index) => [
-      draftStep.id,
-      draftStep.kind === 'deploy'
-        ? (draft.contracts.find(
-            (contract) => contract.id === draftStep.contractId
-          )?.contractName ?? replaceIdsForDisplay(draftStep.id))
-        : draftStep.signature
-          ? `Call ${draftStep.signature}`
-          : `Call #${index + 1}`,
-    ])
-  );
+  const stepLabels = workflowStepLabels(draft, draft.contracts);
 
   // Visiting the wizard is what "sees" pending additions: clear the sidebar
   // badge on mount.

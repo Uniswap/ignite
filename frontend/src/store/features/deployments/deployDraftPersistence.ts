@@ -4,6 +4,7 @@ import {
   ContractSourceSchema,
   Hex32Schema,
   LibraryBindingSchema,
+  RawCallDataSchema,
   SignerCascadeSchema,
   ExternalResolutionSchema,
   makeWorkflowDocumentSchema,
@@ -53,6 +54,7 @@ const DraftCallStepSchema = z.object({
   targetPerChain: z.record(z.string(), CallTargetSchema).optional(),
   signature: z.string().optional(),
   payable: z.boolean().optional(),
+  data: RawCallDataSchema.optional(),
   args: z.record(z.string(), z.unknown()).optional(),
   argsPerChain: z
     .record(z.string(), z.record(z.string(), z.unknown()))

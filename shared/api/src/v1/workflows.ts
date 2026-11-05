@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { V1_BASE_PATH } from './constants.js';
 import { createApiResponseSchema } from '../utils/schema.js';
 import { JobStartedResponseSchema } from './jobs.js';
-import { DeploymentPlanSchema, RAW_CALL_DATA_EXCLUSIVE_FIELDS, RawCallDataSchema, type DeploymentPlan } from './deployments.js';
+import { DeploymentPlanSchema, RawCallDataSchema, rawCallDataIssues, type DeploymentPlan } from './deployments.js';
 import { PluginVersionInfoSchema, type PluginVersionInfoData } from './plugins/versions.js';
 
 const CHAIN_ID_KEY = /^[1-9]\d*$/;
@@ -250,9 +250,7 @@ const WorkflowStepSchema = z.discriminatedUnion('kind', [
   z.object({ id: z.string().min(1), kind: z.literal('deploy'), contractId: z.string().min(1), args: z.record(z.string(), z.unknown()).optional(), argsPerChain: z.record(ChainKeySchema, z.record(z.string(), z.unknown())).optional(), value: DecimalSchema.optional(), valuePerChain: z.record(ChainKeySchema, DecimalSchema).optional(), gasOverrides: GasOverridesSchema.optional(), gasOverridesPerChain: z.record(ChainKeySchema, GasOverridesSchema.partial()).optional(), strategy: WorkflowDeployStrategySchema.optional(), libraries: z.record(z.string(), LibraryBindingSchema).optional(), librariesPerChain: z.record(ChainKeySchema, z.record(z.string(), LibraryBindingSchema)).optional(), wraps: z.object({ stepId: z.string().min(1), contractTypePluginId: z.string().min(1) }).strict().optional(), acknowledgeUninitialized: z.literal(true).optional(), acknowledgeUnverifiedBytecode: z.literal(true).optional() }).strict(),
   z.object({ id: z.string().min(1), kind: z.literal('call'), target: CallTargetSchema, targetPerChain: z.record(ChainKeySchema, CallTargetSchema).optional(), signature: z.string().min(1).optional(), payable: z.boolean().optional(), args: z.record(z.string(), z.unknown()).optional(), argsPerChain: z.record(ChainKeySchema, z.record(z.string(), z.unknown())).optional(), data: RawCallDataSchema.optional(), value: DecimalSchema.optional(), valuePerChain: z.record(ChainKeySchema, DecimalSchema).optional(), gasOverrides: GasOverridesSchema.optional(), gasOverridesPerChain: z.record(ChainKeySchema, GasOverridesSchema.partial()).optional() }).strict(),
 ]).superRefine((step, ctx) => {
-  if (step.kind === 'call' && step.data !== undefined)
-    for (const field of RAW_CALL_DATA_EXCLUSIVE_FIELDS)
-      if (step[field] !== undefined) ctx.addIssue({ code: 'custom', message: `data is mutually exclusive with ${field}`, path: [field] });
+  if (step.kind === 'call') rawCallDataIssues(step, ctx);
   if (step.kind === 'call' && (step.value !== undefined || step.valuePerChain !== undefined) && step.signature !== undefined && step.payable !== true) ctx.addIssue({ code: 'custom', message: 'call value requires payable: true when signature is present', path: ['payable'] });
   payloadIssue(step.args, ctx, ['args']);
   payloadIssue(step.argsPerChain, ctx, ['argsPerChain']);

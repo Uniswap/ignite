@@ -1707,7 +1707,7 @@ export class DeployEngine {
         throw new IgniteError(`Argument edit for unknown step ${stepId}`, ErrorCodes.ILLEGAL_RESOLVE);
       if (index >= lane.currentStepIndex) {
         const planStep = run.plan.steps[index];
-        // Raw call data carries no arguments; an edit would be silently ignored.
+        // Reject here: the run-record schema would otherwise fail the mutation on data + args.
         if (planStep.kind === 'call' && planStep.data !== undefined)
           throw new IgniteError(`Argument edit for raw-data call ${stepId} is not applicable`, ErrorCodes.ILLEGAL_RESOLVE);
         planStep.argsPerChain = {

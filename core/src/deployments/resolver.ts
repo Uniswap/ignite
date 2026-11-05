@@ -200,8 +200,6 @@ export function callAbiItem(step: CallStep, chainId: number, frozenAbi?: unknown
   return item;
 }
 
-// Raw call data is sent verbatim; otherwise the call is ABI-encoded from its
-// signature, and a call with neither sends empty data.
 export function callStepData(step: CallStep, fn: AbiFunction | undefined, args: ArgValues): Hex {
   if (step.data !== undefined) return step.data;
   return fn ? encodeFunctionData({ abi: [fn], functionName: fn.name, args: toConstructorArgs(fn.inputs, args, 'call') as never }) : '0x';

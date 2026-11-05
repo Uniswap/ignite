@@ -13,7 +13,7 @@ import { RepoService } from '../repos/RepoService.js';
 import { RunStore } from './RunStore.js';
 import { getLogger } from '../utils/logger.js';
 import { collectRefs, dynamicDeterministicStepIds, effectiveValue, mergeArgs, mergeCallTarget, mergeGas, mergeLibraries, resolveSigner, resolveStepValues } from './resolver.js';
-import { keccak256, type Abi, type AbiParameter } from 'viem';
+import type { Abi, AbiParameter } from 'viem';
 
 export function renderArtifact(
   run: RunRecord,
@@ -126,7 +126,7 @@ export function renderArtifact(
             }) } : {}),
             ...(step?.kind === 'call' && expected ? (() => {
               const target = mergeCallTarget(step, lane.chainId);
-              return { call: { target: expected.to!, targetSource: target.kind === 'step' ? { stepId: sanitizeText(target.stepId) } : 'literal' as const, ...(step.signature ? { signature: sanitizeText(step.signature) } : {}), ...(step.data ? { dataHash: keccak256(step.data) } : {}) } };
+              return { call: { target: expected.to!, targetSource: target.kind === 'step' ? { stepId: sanitizeText(target.stepId) } : 'literal' as const, ...(step.signature ? { signature: sanitizeText(step.signature) } : {}) } };
             })() : {}),
             ...(pointerEntries.length ? { pointers: pointerEntries } : {}),
             ...(proxy ? { proxy } : {}),

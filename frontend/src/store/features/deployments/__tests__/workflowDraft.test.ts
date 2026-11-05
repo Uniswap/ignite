@@ -118,6 +118,14 @@ describe('workflow deploy drafts', () => {
     expect(workflowDocumentFromDraft(state).steps[1]).toMatchObject(contractTypeDocument.steps[1]);
   });
 
+  it('round-trips raw call data from a workflow through the draft and back', () => {
+    const raw = { id: 'raw', kind: 'call' as const, target: { kind: 'address' as const, address: `0x${'4'.repeat(40)}` }, data: `0x${'11'.repeat(32)}6000` };
+    const rawDocument: WorkflowDocument = { ...document, steps: [...document.steps, raw] };
+    const state = deployDraftReducer(undefined, hydrateWorkflowDraft({ repoPathOrUrl: '/workspace', name: 'release', docHash: 'b'.repeat(64), document: rawDocument }));
+    expect(state.steps.find((step) => step.id === 'raw')).toMatchObject({ data: raw.data });
+    expect(workflowDocumentFromDraft(state).steps.find((step) => step.id === 'raw')).toEqual(raw);
+  });
+
   it('sanitizes workflow contract names before they reach review labels and default run names', () => {
     const hostile = '\u202eTreasury\u0000\u2066';
     const hostileDocument: WorkflowDocument = {
