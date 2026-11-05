@@ -472,6 +472,15 @@ describe('validatePlan', () => {
     expect(result.report.chains['1'].args.ok).toBe(true);
   });
 
+  it('names a contract with no capture result at all', async () => {
+    const result = await validatePlan(plan(), { '1': 'rpc-1' }, deps({ captureBundles: vi.fn(async () => ({})) }));
+    expect(result.report.chains['1'].verification).toMatchObject({
+      code: 'VERIFICATION_BUNDLE_UNAVAILABLE',
+      message: 'Verification bundles are unavailable (Token: Bundle was not captured); no explorers are selected',
+      details: { contracts: [{ contractId: 'token', contractName: 'Token', error: 'Bundle was not captured' }] },
+    });
+  });
+
   it('fails verification when selected explorers lack a captured bundle', async () => {
     const result = await validatePlan(
       plan(),

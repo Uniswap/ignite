@@ -124,8 +124,9 @@ export function foundryCacheProfile(
 }
 
 // Repos with additional_compiler_profiles compile one source under several
-// settings. Name the artifact's own profile and compiler so forge rebuilds the
-// standard JSON input from the settings that produced these bytes.
+// settings. Naming the artifact's own profile and compiler keeps forge on the
+// settings that produced these bytes; standardJsonSettingsMismatches is the
+// guard that refuses a bundle if it still picks different ones.
 export function foundryVerifyArgs(
   artifactPath: string,
   artifact: FoundryArtifact,
@@ -150,19 +151,22 @@ export function foundryVerifyArgs(
 }
 
 // A bundle built from the wrong settings fails explorer verification with a
-// bytecode mismatch long after the deploy; refuse it here instead.
+// bytecode mismatch long after the deploy. Refuse one whose optimizer, viaIR,
+// evmVersion or metadata bytecodeHash differ from the artifact's metadata.
 export function standardJsonSettingsMismatches(
   artifact: FoundryArtifact,
   standardJsonInput: unknown,
 ): string[] {
   const expected = artifact.metadata?.settings;
-  const actual = (standardJsonInput as { settings?: { optimizer?: { enabled?: boolean; runs?: number }; evmVersion?: string; viaIR?: boolean } } | null)?.settings;
+  const actual = (standardJsonInput as { settings?: { optimizer?: { enabled?: boolean; runs?: number }; evmVersion?: string; viaIR?: boolean; metadata?: { bytecodeHash?: string } } } | null)?.settings;
   if (!expected) return [];
   const pairs: Array<[string, unknown, unknown]> = [
     ["optimizer.enabled", expected.optimizer?.enabled ?? false, actual?.optimizer?.enabled ?? false],
     ["optimizer.runs", expected.optimizer?.enabled ? expected.optimizer.runs : undefined, expected.optimizer?.enabled ? actual?.optimizer?.runs : undefined],
     ["viaIR", expected.viaIR ?? false, actual?.viaIR ?? false],
     ["evmVersion", expected.evmVersion, expected.evmVersion === undefined ? undefined : actual?.evmVersion],
+    // solc defaults bytecodeHash to ipfs when the setting is absent.
+    ["metadata.bytecodeHash", expected.metadata?.bytecodeHash ?? "ipfs", actual?.metadata?.bytecodeHash ?? "ipfs"],
   ];
   return pairs
     .filter(([, want, got]) => want !== got)
@@ -175,18 +179,27 @@ export function standardJsonSettingsMismatches(
 // the bundle never uses those values. Fill each missing one with a
 // placeholder and retry, bounded so a misparse cannot loop.
 const MAX_CONFIG_ENV_PLACEHOLDERS = 16;
+export const CONFIG_ENV_PLACEHOLDER = "ignite-unset-config-placeholder";
 export function missingConfigEnvVar(stderr: string): string | undefined {
   return stderr.match(/environment variable `([A-Za-z_][A-Za-z0-9_]*)` not found/)?.[1];
 }
 
-async function runWithConfigEnvPlaceholders(args: string[]) {
+type ExecForge = (args: string[], env: Record<string, string>) => ReturnType<typeof execCommand>;
+const execForge: ExecForge = (args, env) => execCommand("forge", args, "/workspace", { env });
+
+export async function runWithConfigEnvPlaceholders(
+  args: string[],
+  exec: ExecForge = execForge,
+): Promise<{ result: Awaited<ReturnType<typeof execCommand>>; placeholders: string[] }> {
   const env: Record<string, string> = {};
   for (let attempt = 0; ; attempt += 1) {
-    const result = await execCommand("forge", args, "/workspace", { env });
-    if (result.success || attempt >= MAX_CONFIG_ENV_PLACEHOLDERS) return result;
+    const result = await exec(args, env);
+    const placeholders = Object.keys(env);
+    if (result.success || attempt >= MAX_CONFIG_ENV_PLACEHOLDERS) return { result, placeholders };
     const missing = missingConfigEnvVar(String(result.error?.details?.stderr ?? ""));
-    if (!missing || missing in env) return result;
-    env[missing] = "ignite-placeholder";
+    if (!missing || missing in env) return { result, placeholders };
+    console.warn(`foundry.toml references unset ${missing}; using a placeholder to print standard JSON input`);
+    env[missing] = CONFIG_ENV_PLACEHOLDER;
   }
 }
 
@@ -545,11 +558,11 @@ export class FoundryPlugin extends CompilerPlugin {
         );
       }
 
-      const command = await runWithConfigEnvPlaceholders(verifyArgs);
+      const { result: command, placeholders } = await runWithConfigEnvPlaceholders(verifyArgs);
       if (!command.success) {
         return bundleUnavailable(
           `Failed to obtain standard JSON input for ${contractIdentifier}`,
-          command.error?.details,
+          { ...command.error?.details, ...(placeholders.length ? { placeholders } : {}) },
         );
       }
 
@@ -557,6 +570,13 @@ export class FoundryPlugin extends CompilerPlugin {
       if (!standardJsonInput) {
         return bundleUnavailable(
           `Forge returned invalid standard JSON input for ${contractIdentifier}`,
+        );
+      }
+      // A placeholder may only stand in for config the bundle never reads.
+      if (placeholders.length && JSON.stringify(standardJsonInput).includes(CONFIG_ENV_PLACEHOLDER)) {
+        return bundleUnavailable(
+          `Standard JSON input for ${contractIdentifier} depends on unset environment variables`,
+          { placeholders },
         );
       }
       const mismatches = standardJsonSettingsMismatches(artifact, standardJsonInput);

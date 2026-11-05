@@ -165,7 +165,11 @@ export async function getCompilerVerificationBundle(
     throw Object.assign(new Error(error instanceof Error ? error.message : 'Failed to resolve workspace'), { code: ErrorCodes.INIT_ERROR });
   }
   if (!result.success) {
-    throw Object.assign(new Error('Failed to get verification bundle'), {
+    // Keep the plugin's reason (forge stderr summary, settings mismatches):
+    // validation reports this message per contract.
+    const mismatches = result.error?.details?.mismatches;
+    const reason = [result.error?.message, ...(Array.isArray(mismatches) ? mismatches : [])].filter(Boolean).join('; ');
+    throw Object.assign(new Error(reason ? `Failed to get verification bundle: ${reason}` : 'Failed to get verification bundle'), {
       code: result.error?.code ?? ErrorCodes.ARTIFACT_DATA_ERROR,
     });
   }
