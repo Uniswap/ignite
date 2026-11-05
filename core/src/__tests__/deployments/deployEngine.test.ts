@@ -343,6 +343,29 @@ describe('DeployEngine', () => {
     expect(harness.artifactWrites).toBeGreaterThanOrEqual(2);
   });
 
+  it('sends raw call data verbatim to the call target', async () => {
+    const data = `0x${'45'.repeat(32)}6000` as const;
+    const plan = makePlan({ chains: [1], steps: [
+      { id: 'step-1', kind: 'deploy', contractId: 'c1' },
+      { id: 'raw', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, data },
+    ] });
+    const harness = makeEngine();
+    const run = await launchDefault(harness, plan);
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.status === 'completed', 'raw call run completed');
+    expect(harness.executed[1]).toMatchObject({ to: CREATE2_PROXY_ADDRESS, data });
+  });
+
+  it('rejects argument edits on a raw-data call step', async () => {
+    const harness = makeEngine();
+    const seeded = await seedPausedRun(harness, { reason: 'revert', submitted: true });
+    await harness.store.mutate('p1', seeded.run.id, (current) => {
+      current.plan.steps[1] = { id: 'step-2', kind: 'call', target: { kind: 'address', address: ADDRESS }, data: '0x6000' };
+    });
+    await expect(harness.engine.resolveLane('p1', seeded.run.id, seeded.chainId, {
+      action: 'edit', attemptId: seeded.attemptId, commandId: crypto.randomUUID(), edits: { argsByStep: { 'step-2': { owner: ADDRESS } } },
+    })).rejects.toMatchObject({ code: ErrorCodes.ILLEGAL_RESOLVE });
+  });
+
   it('mines a dynamic plugin salt JIT and submits it in proxy calldata', async () => {
     const salt = `0x${'45'.repeat(32)}` as const;
     let predicted: `0x${string}` | undefined; let reads = 0;

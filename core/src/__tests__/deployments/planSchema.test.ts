@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DeploymentPlanSchema, FrozenInputSchema, PrepareStepRequestSchema, RunRecordSchema, RunSummarySchema, ValidateDeploymentRequestSchema, allowedActions } from '@ignite/api';
+import { DeploymentPlanSchema, FrozenInputSchema, MAX_RAW_CALL_DATA_BYTES, PrepareStepRequestSchema, RunRecordSchema, RunSummarySchema, ValidateDeploymentRequestSchema, allowedActions } from '@ignite/api';
 import { renderArtifact } from '../../deployments/artifact.js';
 import fs from 'node:fs';
 
@@ -22,6 +22,19 @@ describe('D5 plan wire schema', () => {
       { id: 'call', kind: 'call', target: { kind: 'step', stepId: 'deploy' }, signature: 'setOwner(address)', payable: false, args: { owner: { $ref: { kind: 'step', stepId: 'deploy' } } } },
     ] };
     expect(DeploymentPlanSchema.parse(d5)).toEqual(d5);
+  });
+  it('accepts raw call data and keeps it exclusive of ABI-encoded call fields', () => {
+    const base = { schemaVersion: 1, contracts: [contract], chains: [1], signers: {} };
+    const raw = { id: 'raw', kind: 'call', target: { kind: 'address', address }, data: `0x${'11'.repeat(32)}6000`, value: '1' };
+    const parse = (step: Record<string, unknown>) => DeploymentPlanSchema.safeParse({ ...base, steps: [{ id: 'deploy', kind: 'deploy', contractId: 'c' }, step] });
+    expect(parse(raw).success).toBe(true);
+    for (const [field, extra] of [['signature', 'ping()'], ['payable', false], ['args', {}], ['argsPerChain', { '1': {} }]] as const) {
+      const result = parse({ ...raw, [field]: extra });
+      expect(result.success).toBe(false);
+      expect(result.error?.issues.map((issue) => issue.message)).toContain(`data is mutually exclusive with ${field}`);
+    }
+    for (const data of ['0x', '0x6', '0xzz', '6000', `0x${'00'.repeat(MAX_RAW_CALL_DATA_BYTES + 1)}`]) expect(parse({ ...raw, data }).success).toBe(false);
+    expect(parse({ ...raw, data: `0x${'00'.repeat(MAX_RAW_CALL_DATA_BYTES)}` }).success).toBe(true);
   });
   it('makes prepare context server-authoritative and validates persisted unlinked bytecode containment', () => {
     expect(PrepareStepRequestSchema.parse({ contracts: [contract], steps: [{ id: 'deploy', kind: 'deploy', contractId: 'c', strategy: { kind: 'create2', salt } }], stepId: 'deploy', chainIds: [1] }).stepId).toBe('deploy');

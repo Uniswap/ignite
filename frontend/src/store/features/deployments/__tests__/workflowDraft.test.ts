@@ -144,6 +144,20 @@ describe('workflow deploy drafts', () => {
     expect(workflowDefaultRunName(state.contracts)).toBe('Deploy Treasury');
   });
 
+  it('labels raw-data call steps distinctly from empty calls', () => {
+    const target = { kind: 'address' as const, address: `0x${'4'.repeat(40)}` };
+    const labels = workflowStepLabels(
+      {
+        steps: [
+          { id: 'raw', kind: 'call', data: '0x6000' },
+          { id: 'empty', kind: 'call' },
+        ].map((step) => ({ ...step, target })) as never,
+      },
+      []
+    );
+    expect(labels).toEqual({ raw: 'Raw call #1', empty: 'Call #2' });
+  });
+
   it('toggles inclusion by step id and records a confirmed external resolution', () => {
     let state = deployDraftReducer(
       undefined,

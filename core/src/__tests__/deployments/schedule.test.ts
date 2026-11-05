@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { DeploymentPlan, FrozenInputs } from '@ignite/api';
-import { getContractAddress } from 'viem';
+import { getContractAddress, toFunctionSelector } from 'viem';
 import { CREATE2_PROXY_ADDRESS } from '@ignite/api';
 import { buildRuntimeCode, buildSchedule, computeCreateAddresses } from '../../deployments/schedule.js';
 
@@ -39,6 +39,21 @@ describe('execution schedule', () => {
   it('skipped-existing steps consume no nonce', () => {
     const addresses = computeCreateAddresses(plan, frozen, 1, new Map([['create', from]]), new Map([[from, 3]]), new Set(['create']));
     expect(addresses.size).toBe(0);
+  });
+
+  it('call entries send raw data verbatim and ABI-encode signature calls', () => {
+    const data = `0x${'11'.repeat(32)}6000` as const;
+    const calls: DeploymentPlan = { ...plan, steps: [
+      { id: 'create', kind: 'deploy', contractId: 'c' },
+      { id: 'raw', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, data },
+      { id: 'ping', kind: 'call', target: { kind: 'address', address: from }, signature: 'ping()' },
+      { id: 'empty', kind: 'call', target: { kind: 'address', address: from } },
+    ] };
+    const signers = new Map<string, `0x${string}`>([['create', from], ['raw', from], ['ping', from], ['empty', from]]);
+    const entries = buildSchedule(calls, frozen, 1, { signers, createAddresses: computeCreateAddresses(calls, frozen, 1, signers, new Map([[from, 0]])) });
+    expect(entries[1]).toMatchObject({ stepId: 'raw', kind: 'tx', to: CREATE2_PROXY_ADDRESS, data });
+    expect(entries[2]).toMatchObject({ stepId: 'ping', data: toFunctionSelector('ping()') });
+    expect(entries[3]).toMatchObject({ stepId: 'empty', data: '0x' });
   });
 
   it('create2 tx entries target the canonical proxy', () => {

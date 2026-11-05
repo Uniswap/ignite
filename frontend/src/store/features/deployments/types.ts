@@ -46,6 +46,8 @@ export interface DraftCallStep {
   targetPerChain?: Record<string, CallTarget>;
   signature?: string;
   payable?: boolean;
+  // Raw calldata sent verbatim; mutually exclusive with signature and args.
+  data?: Hex;
   args?: ArgValues;
   argsPerChain?: Record<string, Partial<ArgValues>>;
   value?: string;

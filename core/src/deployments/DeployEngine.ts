@@ -28,13 +28,13 @@ import { sanitizeRunError } from './errors.js';
 import { RunEvents, type RunListener } from './events.js';
 import {
   callAbiItem,
+  callStepData,
   callTargetAbi,
   collectRefs,
   effectiveValue,
   mergeGas,
   resolveSigner,
   resolveStepValues,
-  toConstructorArgs,
   validateDependencies,
   dynamicDeterministicStepIds,
 } from './resolver.js';
@@ -1119,9 +1119,7 @@ export class DeployEngine {
       const values = resolveStepValues(step, chainId, resolveRef, fn?.inputs ?? [], { frozen: run.inputs, contracts: run.plan.contracts });
       to = values.target!;
       pointers = values.pointers;
-      data = fn
-        ? encodeFunctionData({ abi: [fn], functionName: fn.name, args: toConstructorArgs(fn.inputs, values.args, 'call') as never })
-        : '0x';
+      data = callStepData(step, fn, values.args);
     } else {
       const input = run.inputs[step.contractId];
       if (!input) throw coded('estimation', `Frozen input missing for ${step.contractId}`);
@@ -1709,6 +1707,9 @@ export class DeployEngine {
         throw new IgniteError(`Argument edit for unknown step ${stepId}`, ErrorCodes.ILLEGAL_RESOLVE);
       if (index >= lane.currentStepIndex) {
         const planStep = run.plan.steps[index];
+        // Raw call data carries no arguments; an edit would be silently ignored.
+        if (planStep.kind === 'call' && planStep.data !== undefined)
+          throw new IgniteError(`Argument edit for raw-data call ${stepId} is not applicable`, ErrorCodes.ILLEGAL_RESOLVE);
         planStep.argsPerChain = {
           ...(planStep.argsPerChain ?? {}),
           [key]: { ...(planStep.argsPerChain?.[key] ?? {}), ...args },

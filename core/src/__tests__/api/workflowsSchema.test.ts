@@ -46,6 +46,14 @@ describe('Workflow document schema', () => {
     expect(validateWorkflowClosure(parsed)).toEqual([]);
   });
 
+  it('accepts raw call data on call steps and rejects it alongside a signature', () => {
+    const raw = { id: 'raw', kind: 'call' as const, target: { kind: 'address' as const, address: `0x${'44'.repeat(20)}` }, data: `0x${'11'.repeat(32)}6000` };
+    const doc = document();
+    expect(makeWorkflowDocumentSchema().parse({ ...doc, steps: [...doc.steps, raw] }).steps[2]).toEqual(raw);
+    expect(() => makeWorkflowDocumentSchema().parse({ ...doc, steps: [...doc.steps, { ...raw, signature: 'ping()' }] })).toThrow(/mutually exclusive with signature/);
+    expect(() => makeWorkflowDocumentSchema().parse({ ...doc, steps: [...doc.steps, { ...raw, data: '0x123' }] })).toThrow();
+  });
+
   it.each([
     ['top', (d: any) => ({ ...d, unknown: true })],
     ['source', (d: any) => ({ ...d, sources: [{ ...d.sources[0], unknown: true }] })],

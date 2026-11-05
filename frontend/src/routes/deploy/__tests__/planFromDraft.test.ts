@@ -200,6 +200,18 @@ describe('planFromDraft', () => {
     });
   });
 
+  it('carries raw call data onto the plan step', () => {
+    const data = `0x${'11'.repeat(32)}6000` as const;
+    const target = { kind: 'address' as const, address: `0x${'4'.repeat(40)}` as const };
+    const draft: DeployDraftState = {
+      contracts: [{ id: 'token', repoPathOrUrl: '/repo', frameworkId: 'foundry', artifactPath: 'Token.json', contractName: 'Token', sourcePath: 'Token.sol' }],
+      chains: [1], rpcSelection: {}, explorerSelection: {}, signers: {}, unseenIds: [],
+      steps: [{ id: 'deploy-token', kind: 'deploy', contractId: 'token' }, { id: 'raw', kind: 'call', target, data }],
+      deployExtras: { 'deploy-token': { strategy: { kind: 'create' } } },
+    };
+    expect(planFromDraft(draft, chains).steps[1]).toEqual({ id: 'raw', kind: 'call', target, data });
+  });
+
   it('keeps the compiler canonical library key when assembling a linked contract', () => {
     const draft: DeployDraftState = {
       contracts: [{ id: 'uses-library', repoPathOrUrl: '/repo', frameworkId: 'foundry', artifactPath: 'UsesLibrary.json', contractName: 'UsesLibrary', sourcePath: 'src/UsesLibrary.sol' }],

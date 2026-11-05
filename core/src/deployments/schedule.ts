@@ -1,7 +1,7 @@
-import { encodeDeployData, encodeFunctionData, getContractAddress, type Abi, type AbiParameter } from 'viem';
+import { encodeDeployData, getContractAddress, type Abi, type AbiParameter } from 'viem';
 import { CREATE2_PROXY_ADDRESS, type DeploymentPlan, type DeployStep, type FrozenInputs, type Hex, type Hex32 } from '@ignite/api';
 import { effectiveSalt, initcodeHashOf, predictCreate2Address, create2Calldata } from './create2.js';
-import { callAbiItem, callTargetAbi, dynamicDeterministicStepIds, effectiveValue, resolveSigner, resolveStepValues, toConstructorArgs, validateDependencies } from './resolver.js';
+import { callAbiItem, callStepData, callTargetAbi, dynamicDeterministicStepIds, effectiveValue, resolveSigner, resolveStepValues, toConstructorArgs, validateDependencies } from './resolver.js';
 import { flattenLinkReferences, linkBytecode } from './linking.js';
 import type { DeploymentTypeService } from './DeploymentTypeService.js';
 
@@ -173,7 +173,7 @@ export function buildSchedule(plan: DeploymentPlan, frozen: FrozenInputs, chainI
     if (step.kind === 'call') {
       const fn = callAbiItem(step, chainId, callTargetAbi(plan, step, chainId, frozen));
       const values = resolveStepValues(step, chainId, addresses, fn?.inputs ?? [], { frozen, contracts: plan.contracts });
-      const data = fn ? encodeFunctionData({ abi: [fn], functionName: fn.name, args: toConstructorArgs(fn.inputs, values.args, 'call') }) : '0x';
+      const data = callStepData(step, fn, values.args);
       return { stepId: step.id, kind: 'tx', from, to: values.target!, data, value: effectiveValue(step, chainId) };
     }
     const strategy = step.strategy ?? { kind: 'create' as const };
