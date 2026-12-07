@@ -74,7 +74,7 @@ function createAllTypedApiActions<T extends Record<string, unknown>>(
   for (const endpoint in routes) {
     (actions as Record<keyof T, unknown>)[endpoint as keyof T] = createTypedApiAction(
       endpoint as keyof typeof v1Routes
-    );
+    ) as CreateTypedApiActions<T>[keyof T];
   }
 
   return actions;
