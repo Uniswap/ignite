@@ -11,7 +11,7 @@ import type {
   WorkflowDocument,
   WorkflowRunBinding,
 } from '@ignite/api';
-import { allowedActions, CREATE2_PROXY_ADDRESS } from '@ignite/api';
+import { allowedActions, CREATE2_PROXY_ADDRESS, CREATEX_ADDRESS } from '@ignite/api';
 import { RpcProviderService } from '../chains/RpcProviderService.js';
 import { RpcStore } from '../chains/RpcStore.js';
 import { ChainRegistry } from '../chains/ChainRegistry.js';
@@ -40,7 +40,8 @@ import {
 } from './resolver.js';
 import { ackIsFresh, buildInitcode, buildRuntimeCode, predictPlanAddresses } from './schedule.js';
 import { create2Calldata, effectiveSalt, initcodeHashOf, predictCreate2Address } from './create2.js';
-import { decomposeCreationCalldata } from './create2.js';
+import { create3Calldata, predictPlanCreate3Address } from './create3.js';
+import { creationLayout, decomposeCreationCalldata } from './create2.js';
 import { linkBytecode } from './linking.js';
 import { RunStore } from './RunStore.js';
 import { runStatus } from './runStatus.js';
@@ -1154,8 +1155,11 @@ export class DeployEngine {
               predictedAddress = prepared.predictedAddress; salt = prepared.salt; jit = { predictedAddress, salt, notes: prepared.notes };
             } else {
               salt = effectiveSalt(strategy, chainId);
-              if (!salt) throw new Error(`Create2 step ${step.id} has no salt`);
-              predictedAddress = predictCreate2Address(salt, initcodeHashOf(initcode)); jit = { predictedAddress, salt, notes: [] };
+              if (!salt) throw new Error(`${strategy.kind === 'create3' ? 'Create3' : 'Create2'} step ${step.id} has no salt`);
+              predictedAddress = strategy.kind === 'create3'
+                ? predictPlanCreate3Address(step.id, salt as `0x${string}`, signer.address as Hex, chainId)
+                : predictCreate2Address(salt, initcodeHashOf(initcode));
+              jit = { predictedAddress, salt, notes: [] };
             }
           } catch (error) { throw coded('estimation', error instanceof Error ? error.message : String(error)); }
         }
@@ -1195,8 +1199,18 @@ export class DeployEngine {
             throw coded('create2-collision', `Code already exists at predicted address ${predictedAddress}`);
           }
         }
-        to = CREATE2_PROXY_ADDRESS;
-        data = create2Calldata((jit?.salt ?? strategy.saltPerChain?.[String(chainId)] ?? strategy.salt)!, initcode);
+        const deploySalt = (jit?.salt ?? strategy.saltPerChain?.[String(chainId)] ?? strategy.salt)!;
+        if (strategy.kind === 'create3') {
+          // The guarded salt depends on msg.sender, so the address committed at
+          // review only holds if this signer sends the transaction.
+          if (predictPlanCreate3Address(step.id, deploySalt, signer.address as Hex, chainId).toLowerCase() !== predictedAddress.toLowerCase())
+            throw coded('signer-mismatch', `Create3 step ${step.id} predicts ${predictedAddress} for a different signer`);
+          to = CREATEX_ADDRESS;
+          data = create3Calldata(deploySalt, initcode);
+        } else {
+          to = CREATE2_PROXY_ADDRESS;
+          data = create2Calldata(deploySalt, initcode);
+        }
       }
     }
     const gas = mergeGas(step, chainId);
@@ -1485,7 +1499,7 @@ export class DeployEngine {
     const linkedCreationCode = input.creationCodeLinkReferences
       ? linkBytecode(input.creationBytecode, input.creationCodeLinkReferences, attempt.expected.libraries ?? {})
       : input.creationBytecode as Hex;
-    const strategy = planStep.strategy?.kind === 'create' || !planStep.strategy ? 'create' : 'create2';
+    const strategy = creationLayout(planStep.strategy);
     const decomposition = decomposeCreationCalldata(data, linkedCreationCode, strategy);
     if (!decomposition) {
       getLogger().warn(`verification enqueue skipped for ${hash}: creation calldata does not match frozen linked bytecode`);

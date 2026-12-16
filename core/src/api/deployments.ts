@@ -295,7 +295,7 @@ export function createDeploymentHandlers(
           contracts: body.contracts,
           steps: body.steps,
           chains: body.chainIds,
-          signers: {},
+          signers: body.signers ?? {},
         };
         try {
           validateDependencies(plan);
@@ -388,21 +388,21 @@ export function createDeploymentHandlers(
             };
             continue;
           }
-          if (step.strategy?.kind !== 'create2')
+          if (step.strategy?.kind !== 'create2' && step.strategy?.kind !== 'create3')
             throw new IgniteError(
-              'Only create2 and plugin steps can be prepared',
+              'Only create2, create3 and plugin steps can be prepared',
               'PREPARE_STRATEGY_INVALID'
             );
           const salt = effectiveSalt(step.strategy, chainId);
           if (!salt)
             throw new IgniteError(
-              `No create2 salt is available for chain ${chainId}`,
+              `No ${step.strategy.kind} salt is available for chain ${chainId}`,
               'CREATE2_SALT_REQUIRED'
             );
           chains[String(chainId)] = {
             salt,
             initcodeHash,
-            predictedAddress: predictCreate2Address(salt, initcodeHash),
+            predictedAddress: predictions[step.id]?.predictedAddress ?? predictCreate2Address(salt, initcodeHash),
             notes: [],
           };
         }

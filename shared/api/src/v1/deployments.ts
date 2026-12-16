@@ -31,6 +31,14 @@ export const CREATE2_PROXY_RUNTIME_CODE =
   '0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf3' as const;
 export const CREATE2_PROXY_RUNTIME_HASH =
   '0x2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989' as const;
+// CreateX factory (pcaversaccio/createx), same address on every chain it is
+// deployed to. The runtime hash is the one the CreateX README publishes.
+export const CREATEX_ADDRESS = '0xba5Ed099633D3B313e4D5F7bdc1305d3c28ba5Ed' as const;
+export const CREATEX_RUNTIME_HASH =
+  '0xbd8a7ea8cfca7b4e5f5041d7d4b17bc317c5ce42cfbc42066a00cf26b43eb53f' as const;
+// Built-in deployment-type plugin that mines CreateX CREATE3 salts. It is a
+// salt source for the create3 strategy, not a CREATE2 deployment type.
+export const CREATE3_SALT_MINER_PLUGIN_ID = 'create3-saltmill' as const;
 export const CREATE2_PROXY_DEPLOYER_ADDRESS =
   '0x3fab184622dc19b6109349b94811493bf2a45362' as const;
 export const CREATE2_PROXY_PRESIGNED_DEPLOYMENT_TX =
@@ -108,6 +116,7 @@ export type AckMap = Record<string, { predictedAddress: Hex; initcodeHash: Hex32
 export type DeployStrategy =
   | { kind: 'create' }
   | { kind: 'create2'; salt: Hex32; saltPerChain?: Record<string, Hex32>; acknowledgeDeployed?: AckMap }
+  | { kind: 'create3'; salt: Hex32; saltPerChain?: Record<string, Hex32>; acknowledgeDeployed?: AckMap }
   | { kind: 'plugin'; pluginId: string; params?: Record<string, unknown>; salt?: Hex32; saltPerChain?: Record<string, Hex32>; prepared?: Record<string, { initcodeHash: Hex32; predictedAddress: Hex }>; acknowledgeDeployed?: AckMap };
 export type CallTarget = { kind: 'step'; stepId: string } | { kind: 'address'; address: Hex };
 export interface CallStep {
@@ -217,6 +226,7 @@ const AckMapSchema = z.record(ChainIdKeySchema, z.object({ predictedAddress: Add
 export const DeployStrategySchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('create') }),
   z.object({ kind: z.literal('create2'), salt: Hex32Schema, saltPerChain: z.record(ChainIdKeySchema, Hex32Schema).optional(), acknowledgeDeployed: AckMapSchema.optional() }),
+  z.object({ kind: z.literal('create3'), salt: Hex32Schema, saltPerChain: z.record(ChainIdKeySchema, Hex32Schema).optional(), acknowledgeDeployed: AckMapSchema.optional() }),
   z.object({ kind: z.literal('plugin'), pluginId: z.string().min(1), params: z.record(z.string(), z.unknown()).optional(), salt: Hex32Schema.optional(), saltPerChain: z.record(ChainIdKeySchema, Hex32Schema).optional(), prepared: z.record(ChainIdKeySchema, z.object({ initcodeHash: Hex32Schema, predictedAddress: AddressSchema })).optional(), acknowledgeDeployed: AckMapSchema.optional() }),
 ]) satisfies z.ZodType<DeployStrategy>;
 export const CallTargetSchema = z.discriminatedUnion('kind', [
@@ -1106,11 +1116,11 @@ export interface ValidateDeploymentData {
 
 // Server-authoritative preview: the client supplies draft plan context, never
 // resolved addresses. Batch B2 supplies the handler and spreads this route.
-export interface PrepareStepRequest { contracts: ContractSource[]; steps: Step[]; stepId: string; chainIds: number[]; }
+export interface PrepareStepRequest { contracts: ContractSource[]; steps: Step[]; stepId: string; chainIds: number[]; signers?: SignerCascade; }
 export interface PrepareStepData { chains: Record<string, { salt: Hex32; predictedAddress: Hex; initcodeHash: Hex32; notes: string[] }> }
 export const PrepareStepRequestSchema = createRequestSchema<PrepareStepRequest>('PrepareStepRequestSchema')(
-  z.object({ contracts: z.array(ContractSourceSchema).min(1), steps: z.array(StepSchema).min(1), stepId: z.string().min(1), chainIds: z.array(z.number().int().positive()).min(1) }).superRefine((request, ctx) => {
-    const plan = DeploymentPlanSchema.safeParse({ schemaVersion: 1, contracts: request.contracts, steps: request.steps, chains: request.chainIds, signers: {} });
+  z.object({ contracts: z.array(ContractSourceSchema).min(1), steps: z.array(StepSchema).min(1), stepId: z.string().min(1), chainIds: z.array(z.number().int().positive()).min(1), signers: SignerCascadeSchema.optional() }).superRefine((request, ctx) => {
+    const plan = DeploymentPlanSchema.safeParse({ schemaVersion: 1, contracts: request.contracts, steps: request.steps, chains: request.chainIds, signers: request.signers ?? {} });
     if (!plan.success) for (const issue of plan.error.issues) ctx.addIssue({ ...issue, path: issue.path });
     if (!request.steps.some((step) => step.id === request.stepId && step.kind === 'deploy')) ctx.addIssue({ code: 'custom', message: 'stepId must name a deploy step', path: ['stepId'] });
   }),
@@ -1262,7 +1272,7 @@ export interface DeploymentArtifact {
         signerAddress?: string;
         address?: Hex;
         unresolvedTx?: { txHash?: Hex; note?: string };
-        strategy?: { kind: 'create' | 'create2' | 'plugin'; pluginId?: string; salt?: Hex32; predictedAddress?: Hex; notes?: string[] };
+        strategy?: { kind: 'create' | 'create2' | 'create3' | 'plugin'; pluginId?: string; salt?: Hex32; predictedAddress?: Hex; notes?: string[] };
         libraries?: Array<{ key: string; address: Hex; source: 'literal' | { stepId: string } }>;
         call?: { target: Hex; targetSource: 'literal' | { stepId: string }; signature?: string };
         pointers?: Array<{ path: string; stepId: string; address: Hex; source?: 'step' | 'suggestion' | 'manual'; via?: string }>;
@@ -1475,7 +1485,7 @@ export const DeploymentArtifactSchema = z.object({
           unresolvedTx: z
             .object({ txHash: HexSchema.optional(), note: z.string().optional() })
             .optional(),
-          strategy: z.object({ kind: z.enum(['create', 'create2', 'plugin']), pluginId: z.string().min(1).optional(), salt: Hex32Schema.optional(), predictedAddress: AddressSchema.optional(), notes: z.array(z.string().max(256)).max(8).optional() }).optional(),
+          strategy: z.object({ kind: z.enum(['create', 'create2', 'create3', 'plugin']), pluginId: z.string().min(1).optional(), salt: Hex32Schema.optional(), predictedAddress: AddressSchema.optional(), notes: z.array(z.string().max(256)).max(8).optional() }).optional(),
           libraries: z.array(z.object({ key: z.string().min(1), address: AddressSchema, source: z.union([z.literal('literal'), z.object({ stepId: z.string().min(1) })]) })).optional(),
           call: z.object({ target: AddressSchema, targetSource: z.union([z.literal('literal'), z.object({ stepId: z.string().min(1) })]), signature: z.string().min(1).optional() }).optional(),
           pointers: z.array(z.object({ path: z.string().min(1), stepId: z.string().min(1), address: AddressSchema, source: z.enum(['step', 'suggestion', 'manual']).optional(), via: z.string().max(256).optional() })).optional(),

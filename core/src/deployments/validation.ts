@@ -24,7 +24,7 @@ import type {
   WorkflowRunBinding,
   StorageSlotChangesData,
 } from '@ignite/api';
-import { CREATE2_PROXY_ADDRESS, CREATE2_PROXY_RUNTIME_HASH } from '@ignite/api';
+import { CREATE2_PROXY_ADDRESS, CREATE2_PROXY_RUNTIME_HASH, CREATEX_ADDRESS, CREATEX_RUNTIME_HASH } from '@ignite/api';
 import { ArtifactFreezeService } from './ArtifactFreezeService.js';
 import {
   effectiveValue,
@@ -950,9 +950,11 @@ async function validateCreate2(
   const deterministic = plan.steps.filter(
     (step): step is import('@ignite/api').DeployStep =>
       step.kind === 'deploy' &&
-      (step.strategy?.kind === 'create2' || step.strategy?.kind === 'plugin')
+      (step.strategy?.kind === 'create2' || step.strategy?.kind === 'create3' || step.strategy?.kind === 'plugin')
   );
   if (!deterministic.length) return { item: success('No create2 steps') };
+  const usesCreate2Proxy = deterministic.some((step) => step.strategy?.kind !== 'create3');
+  const usesCreateX = deterministic.some((step) => step.strategy?.kind === 'create3');
   if (freezeError || !rpcUrl)
     return {
       item: failure(
@@ -969,24 +971,43 @@ async function validateCreate2(
           'RPC client cannot read the deterministic deployment proxy'
         ),
       };
-    const runtime = await client.getCode({ address: CREATE2_PROXY_ADDRESS });
-    if (!runtime || runtime === '0x')
-      return {
-        item: failure(
-          'CREATE2_PROXY_MISSING',
-          'The canonical CREATE2 proxy is not deployed'
-        ),
-      };
-    if (
-      keccak256(runtime).toLowerCase() !==
-      CREATE2_PROXY_RUNTIME_HASH.toLowerCase()
-    )
-      return {
-        item: failure(
-          'CREATE2_PROXY_MISMATCH',
-          'The canonical CREATE2 proxy has unexpected runtime code'
-        ),
-      };
+    if (usesCreate2Proxy) {
+      const runtime = await client.getCode({ address: CREATE2_PROXY_ADDRESS });
+      if (!runtime || runtime === '0x')
+        return {
+          item: failure(
+            'CREATE2_PROXY_MISSING',
+            'The canonical CREATE2 proxy is not deployed'
+          ),
+        };
+      if (
+        keccak256(runtime).toLowerCase() !==
+        CREATE2_PROXY_RUNTIME_HASH.toLowerCase()
+      )
+        return {
+          item: failure(
+            'CREATE2_PROXY_MISMATCH',
+            'The canonical CREATE2 proxy has unexpected runtime code'
+          ),
+        };
+    }
+    if (usesCreateX) {
+      const runtime = await client.getCode({ address: CREATEX_ADDRESS });
+      if (!runtime || runtime === '0x')
+        return {
+          item: failure(
+            'CREATEX_MISSING',
+            `CreateX is not deployed at ${CREATEX_ADDRESS} on this chain, so create3 steps cannot deploy here`
+          ),
+        };
+      if (keccak256(runtime).toLowerCase() !== CREATEX_RUNTIME_HASH.toLowerCase())
+        return {
+          item: failure(
+            'CREATEX_MISMATCH',
+            `The contract at ${CREATEX_ADDRESS} is not the published CreateX runtime`
+          ),
+        };
+    }
     if (!snapshot) throw snapshotError ?? new Error('Create2 predictions are unavailable');
     const predictions = snapshot.predictions;
     const installed = deterministic.some(
@@ -1094,7 +1115,7 @@ async function validateCreate2(
       if (!reviewPredicted[id]) reviewPredicted[id] = { predictedAddress, provisional: true, kind: 'create' };
     }
     return {
-      item: success('CREATE2 proxy and predicted addresses are ready', {
+      item: success(`${[usesCreate2Proxy ? 'CREATE2 proxy' : undefined, usesCreateX ? 'CreateX' : undefined].filter(Boolean).join(' and ')} and predicted addresses are ready`, {
         predicted: reviewPredicted,
         ...(provisionalSteps.length ? { provisionalSteps } : {}),
       }),
