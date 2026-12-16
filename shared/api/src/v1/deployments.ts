@@ -363,6 +363,7 @@ export type PauseReason =
   | "rpc-binding-changed"
   | 'pointer-unresolved'
   | 'create2-collision'
+  | 'create3-collision'
   | 'created-code-missing';
 export type RunStatus =
   | "running"
@@ -687,6 +688,7 @@ export const PauseReasonSchema = z.enum([
   "rpc-binding-changed",
   'pointer-unresolved',
   'create2-collision',
+  'create3-collision',
   'created-code-missing',
 ]) satisfies z.ZodType<PauseReason>;
 export const RunStatusSchema = z.enum([
@@ -992,6 +994,9 @@ const NEEDS_REVIEW_UNKNOWN_HASH_ACTIONS: ResolveAction[] = [
 export function allowedActions(ctx: PauseContext): ResolveAction[] {
   if (ctx.reason === 'pointer-unresolved') return PRE_SUBMISSION_ACTIONS;
   if (ctx.reason === 'create2-collision') return ['accept-deployed', 'retry', 'skip', 'abort-lane'];
+  // Code at a CREATE3 address says nothing about which contract is there, so
+  // it can never be accepted as this step's deployment.
+  if (ctx.reason === 'create3-collision') return ['retry', 'skip', 'abort-lane'];
   if (ctx.reason === 'created-code-missing') return ['recheck', 'abort-lane'];
   if (ctx.reason === "revert") return REVERT_ACTIONS;
   if (ctx.reason === "receipt-timeout") {

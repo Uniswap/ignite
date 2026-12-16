@@ -1198,14 +1198,17 @@ export class DeployEngine {
               }, chainId);
               return;
             }
-            throw coded('create2-collision', `Code already exists at predicted address ${predictedAddress}`);
+            throw coded(strategy.kind === 'create3' ? 'create3-collision' : 'create2-collision', `Code already exists at predicted address ${predictedAddress}`);
           }
         }
         const deploySalt = (jit?.salt ?? strategy.saltPerChain?.[String(chainId)] ?? strategy.salt)!;
         if (strategy.kind === 'create3') {
           // The guarded salt depends on msg.sender, so the address committed at
           // review only holds if this signer sends the transaction.
-          if (predictPlanCreate3Address(step.id, deploySalt, signer.address as Hex, chainId).toLowerCase() !== predictedAddress.toLowerCase())
+          let signerAddress: Hex;
+          try { signerAddress = predictPlanCreate3Address(step.id, deploySalt, signer.address as Hex, chainId); }
+          catch (error) { throw coded('signer-mismatch', error instanceof Error ? error.message : String(error)); }
+          if (signerAddress.toLowerCase() !== predictedAddress.toLowerCase())
             throw coded('signer-mismatch', `Create3 step ${step.id} predicts ${predictedAddress} for a different signer`);
           to = CREATEX_ADDRESS;
           data = create3Calldata(deploySalt, initcode);
@@ -1275,7 +1278,7 @@ export class DeployEngine {
           }, chainId);
           return;
         }
-        throw coded('create2-collision', `Code already exists at predicted address ${jit.predictedAddress}`);
+        throw coded(step.kind === 'deploy' && step.strategy?.kind === 'create3' ? 'create3-collision' : 'create2-collision', `Code already exists at predicted address ${jit.predictedAddress}`);
       }
     }
     const chain = await this.deps.chainMetadata(chainId);

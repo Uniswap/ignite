@@ -5,6 +5,7 @@ import { benchmarkCreate3Salt, mineCreate3Salt, type ExecutePlugin } from '../de
 import { JobManager } from '../jobs/JobManager.js';
 import { PluginExecutor } from '../plugins/containers/PluginExecutor.js';
 import { sendCaughtError } from './utils/errors.js';
+import { IgniteError } from '../types/errors.js';
 
 export interface DeploymentTypeHandlerDeps {
   jobs: Pick<JobManager, 'start' | 'list'>;
@@ -21,6 +22,9 @@ export function createDeploymentTypeHandlers(deps?: Partial<DeploymentTypeHandle
   // so the next request retries.
   let benchmark: Promise<number> | undefined;
   const measuredRate = () => {
+    // A rate measured while a mining job holds the cores would be cached low.
+    if (!benchmark && jobs().list({ active: true }).some((job) => job.type === MINE_JOB_TYPE))
+      throw new IgniteError('A salt is being mined; the rate can be measured once it finishes', 'CREATE3_MINE_BUSY');
     benchmark ??= benchmarkCreate3Salt(execute).catch((error: unknown) => { benchmark = undefined; throw error; });
     return benchmark;
   };

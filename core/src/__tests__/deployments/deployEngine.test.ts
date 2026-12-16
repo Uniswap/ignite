@@ -481,11 +481,12 @@ describe('DeployEngine', () => {
   });
 
   it('pauses a create3 step whose committed address belongs to another signer', async () => {
-    const salt = `0x${'00'.repeat(20)}01${'00'.repeat(10)}09` as `0x${string}`;
+    const other = '0x00000000000000000000000000000000000000aa' as const;
+    const salt = `${other}00${'00'.repeat(10)}09` as `0x${string}`;
     const plan = makePlan({ chains: [1], steps: [{ id: 'step-1', kind: 'deploy', contractId: 'c1', strategy: { kind: 'create3', salt } }] });
-    // The open+chain salt hashes the chain id, so an address committed for
-    // another chain is the stand-in for a mismatched commitment here.
-    const predictedAddress = predictCreate3Address(salt, ADDRESS, 2);
+    // Committed at review for a signer whose address heads the salt; the
+    // plan's signer is ADDRESS, so CreateX would treat the salt as unprotected.
+    const predictedAddress = predictCreate3Address(salt, other, 1);
     const harness = makeEngine({
       validate: async () => ({ ...validated(plan), predicted: { '1': { 'step-1': { salt, initcodeHash: initcodeHashOf('0x6000'), predictedAddress } } } }),
       getCode: async () => '0x',
@@ -504,9 +505,10 @@ describe('DeployEngine', () => {
       getCode: async () => '0x01',
     });
     const run = await launchDefault(harness, plan);
-    await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'create2-collision', 'create3 collision paused despite ack');
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'create3-collision', 'create3 collision paused despite ack');
     const current = (await harness.engine.get('p1', run.id))!;
-    await expect(harness.engine.resolveLane('p1', run.id, 1, { action: 'accept-deployed', attemptId: current.lanes['1'].pause!.attemptId, commandId: crypto.randomUUID() })).rejects.toThrow(/CREATE3 address/);
+    await expect(harness.engine.resolveLane('p1', run.id, 1, { action: 'accept-deployed', attemptId: current.lanes['1'].pause!.attemptId, commandId: crypto.randomUUID() })).rejects.toThrow();
+    expect(allowedActions({ reason: 'create3-collision', capability: 'sign-and-send', submitted: false, hasIntent: false })).not.toContain('accept-deployed');
     expect(harness.executed).toHaveLength(0);
   });
 

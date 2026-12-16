@@ -7,11 +7,7 @@ import type {
 } from '@ignite/api';
 import { apiClient } from '../../../store/api/client';
 import { useAppDispatch, useAppSelector } from '../../../store';
-import {
-  jobStarted,
-  selectActiveJobs,
-  selectJob,
-} from '../../../store/features/jobs/jobsSlice';
+import { jobStarted, selectJob } from '../../../store/features/jobs/jobsSlice';
 import { wsSend } from '../../../store/middleware/websocket';
 import {
   setCreate3Options,
@@ -51,6 +47,9 @@ const PROTECTIONS: Array<{ value: Create3SaltProtection; label: string }> = [
 // Prefixes past this length need an explicit confirmation before mining.
 const CONFIRM_PREFIX_LENGTH = 9;
 const ESTIMATE_LENGTHS = [4, 6, 8, 10];
+// Mining jobs whose outcome this session already applied or reported, so a
+// remount does not apply a finished job twice.
+const handledJobs = new Set<string>();
 
 export default function Create3SaltSection({
   stepId,
@@ -82,16 +81,18 @@ export default function Create3SaltSection({
   const [startedJobId, setStartedJobId] = useState<string>();
   const [mineError, setMineError] = useState<string>();
   const [confirmed, setConfirmed] = useState(false);
-  // Core runs one mining job at a time; reattach to it after navigating away.
-  const activeJobId = useAppSelector(
+  // Core runs one mining job at a time; reattach to this step's job after
+  // navigating away, including one that finished in the meantime.
+  const knownJobId = useAppSelector(
     (state) =>
-      selectActiveJobs(state).find(
+      Object.values(state.jobs.byId).find(
         (item) =>
           item.type === 'create3.mine' &&
-          (item.params as { stepId?: unknown }).stepId === stepId
+          (item.params as { stepId?: unknown }).stepId === stepId &&
+          !handledJobs.has(item.id)
       )?.id
   );
-  const jobId = startedJobId ?? activeJobId;
+  const jobId = startedJobId ?? knownJobId;
   const job = useAppSelector((state) =>
     jobId ? selectJob(state, jobId) : undefined
   );
@@ -115,19 +116,22 @@ export default function Create3SaltSection({
     };
   }, [source, rate]);
 
+  const jobState = job?.state;
   useEffect(() => {
-    if (!jobId || !job) return;
-    if (job.state === 'failed')
-      setMineError(job.error?.message ?? 'Mining failed');
-    if (job.state !== 'succeeded') return;
+    if (!jobId || (jobState !== 'succeeded' && jobState !== 'failed')) return;
+    if (handledJobs.has(jobId)) return;
     let live = true;
-    // Terminal state frames carry no result; fetch the record for it.
+    // Terminal state frames carry neither result nor error; fetch the record.
     apiClient
       .request('getJob', { params: { jobId } })
       .then((response) => {
         if (!live) return;
         if (!('data' in response)) throw new Error(response.message);
-        const { result, params } = response.data.job as {
+        handledJobs.add(jobId);
+        const record = response.data.job;
+        if (record.state === 'failed')
+          throw new Error(record.error?.message ?? 'Mining failed');
+        const { result, params } = record as unknown as {
           result?: MineCreate3SaltResult;
           params: { prefix?: string; protection?: string; chainId?: number };
         };
@@ -137,21 +141,31 @@ export default function Create3SaltSection({
             'The prefix or protection changed while mining; mine again'
           );
         const salt = result.salt as Hex32;
-        if (
+        const chainBoundJob =
           params.protection === 'sender-chain' ||
-          params.protection === 'open-chain'
-        )
+          params.protection === 'open-chain';
+        if (chainBoundJob)
           dispatch(setSaltPerChain({ stepId, chainId: params.chainId!, salt }));
-        else dispatch(setSalt({ stepId, salt }));
+        // The plan needs a global salt; a chain-bound one doubles as it when
+        // there is a single chain or nothing else set yet.
+        if (!chainBoundJob || chainIds.length === 1 || !strategy.salt)
+          dispatch(setSalt({ stepId, salt }));
         setStartedJobId(undefined);
       })
       .catch((reason) => live && setMineError(apiErrorMessage(reason)));
     return () => {
       live = false;
     };
-    // Applies a finished job once; the draft inputs are read at that moment.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dispatch, job?.state, jobId, stepId]);
+  }, [
+    chainIds.length,
+    dispatch,
+    jobId,
+    jobState,
+    prefix,
+    protection,
+    stepId,
+    strategy.salt,
+  ]);
 
   const issue = useMemo(
     () => (strategy.salt ? create3SaltIssue(strategy.salt, signer) : undefined),
@@ -183,7 +197,16 @@ export default function Create3SaltSection({
           chainId: mineChain!,
         },
       });
-      if (!('data' in response)) throw new Error(response.message);
+      if (!('data' in response)) {
+        // Another step's job holds the miner; follow it so it can be cancelled.
+        const busy = (response.details as { jobId?: unknown } | undefined)
+          ?.jobId;
+        if (typeof busy === 'string') {
+          dispatch(wsSend({ type: 'subscribe', jobId: busy }));
+          setStartedJobId(busy);
+        }
+        throw new Error(response.message);
+      }
       dispatch(
         jobStarted({
           jobId: response.data.jobId,
@@ -410,6 +433,13 @@ export default function Create3SaltSection({
           {mineError && <span className="text-err">{mineError}</span>}
           {strategy.salt && (
             <span className="mono-data break-all">Salt: {strategy.salt}</span>
+          )}
+          {Object.entries(strategy.saltPerChain ?? {}).map(
+            ([chainId, salt]) => (
+              <span key={chainId} className="mono-data break-all">
+                Chain {chainId} salt: {salt}
+              </span>
+            )
           )}
         </div>
       )}
