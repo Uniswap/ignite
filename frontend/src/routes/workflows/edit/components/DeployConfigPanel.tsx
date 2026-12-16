@@ -16,6 +16,9 @@ import { apiClient } from '../../../../store/api/client';
 import type { PluginRow } from '../../../../store/features/plugins/pluginsSlice';
 
 const zeroSalt = `0x${'0'.repeat(64)}`;
+// Not a usable CreateX salt: validation rejects it until the author sets the
+// signer address as the first 20 bytes.
+const create3PlaceholderSalt = `0x${'ff'.repeat(20)}00${'0'.repeat(22)}`;
 const hex32 = /^0x[0-9a-fA-F]{64}$/;
 
 export function deployStrategyPlugins(rows: PluginRow[]): PluginRow[] {
@@ -184,7 +187,9 @@ export default function DeployConfigPanel({
   const changeKind = (value: string) => {
     if (value === 'create') write({ kind: 'create' });
     else if (value === 'create2') write({ kind: 'create2', salt: zeroSalt });
-    else if (value === 'create3') write({ kind: 'create3', salt: zeroSalt });
+    // A zero salt is CreateX's unprotected mode, so create3 starts from a
+    // signer-bound salt the author fills in instead.
+    else if (value === 'create3') write({ kind: 'create3', salt: create3PlaceholderSalt });
     else {
       const plugin = candidates.find(
         (item) => item.pluginId === value.slice(7)

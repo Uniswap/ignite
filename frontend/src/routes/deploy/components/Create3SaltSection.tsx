@@ -284,8 +284,8 @@ export default function Create3SaltSection({
           </label>
           <div className="card-milky p-3 grid gap-2 text-xs">
             <span>
-              Mining natively with saltmill uses your GPU and every CPU core,
-              which is much faster than mining in Ignite. Install it with{' '}
+              Mining natively with saltmill uses every CPU core, and the GPU on
+              macOS, so it is much faster than mining in Ignite. Install it with{' '}
               <code className="mono-data">cargo install saltmill</code>, then
               run:
             </span>

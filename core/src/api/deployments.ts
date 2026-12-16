@@ -402,7 +402,9 @@ export function createDeploymentHandlers(
           chains[String(chainId)] = {
             salt,
             initcodeHash,
-            predictedAddress: predictions[step.id]?.predictedAddress ?? predictCreate2Address(salt, initcodeHash),
+            predictedAddress: step.strategy.kind === 'create3'
+              ? (predictions[step.id]?.predictedAddress ?? (() => { throw new IgniteError(`No create3 prediction for ${step.id} on chain ${chainId}`, 'CREATE3_PREDICTION_FAILED'); })())
+              : predictCreate2Address(salt, initcodeHash),
             notes: [],
           };
         }

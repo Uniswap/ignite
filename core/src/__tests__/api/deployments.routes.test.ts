@@ -107,6 +107,23 @@ describe('deployment route handlers', () => {
     });
   });
 
+  it('prepares a create3 preview from the submitted signer', async () => {
+    const handlers = createDeploymentHandlers({
+      engine: { launch: vi.fn(), resolveLane: vi.fn(), resume: vi.fn(), abort: vi.fn() } as never,
+      getProfileManager: async () => ({ getCurrentProfile: () => 'one' }),
+      freezeInputs: vi.fn(async () => frozen as never),
+    });
+    const signer = '0x2179a60856E37dfeAacA0ab043B931fE224b27B6' as Hex;
+    const salt = '0x2179a60856e37dfeaaca0ab043b931fe224b27b6008dcec3df9aa80101000000' as Hex;
+    const withSigner = reply();
+    await handlers.prepareDeploymentStep(request({ ...prepareBody({ kind: 'create3', salt }), signers: { global: { pluginId: 'p', accountId: 'a', address: signer } } }) as never, withSigner);
+    expect(withSigner.statusCode).toBe(200);
+    expect((withSigner.body as { data: { chains: Record<string, { predictedAddress: string }> } }).data.chains['1'].predictedAddress).toBe('0x00000000658BB5363E5Fba7cA0b86AF6557B50cB');
+    const withoutSigner = reply();
+    await handlers.prepareDeploymentStep(request(prepareBody({ kind: 'create3', salt })) as never, withoutSigner);
+    expect(withoutSigner.statusCode).not.toBe(200);
+  });
+
   it('uses plugin preparation but rejects plugin-controlled address math', async () => {
     const salt = `0x${'22'.repeat(32)}` as Hex;
     const prepare = vi.fn(async () => ({
