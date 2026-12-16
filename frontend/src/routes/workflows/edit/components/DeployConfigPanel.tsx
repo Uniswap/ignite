@@ -6,6 +6,7 @@ import type {
   WorkflowRequiredPlugin,
 } from '@ignite/api';
 import {
+  CREATE3_SALT_MINER_PLUGIN_ID,
   makeWorkflowDocumentSchema,
   sanitizeDisplayText,
   stripGitUrlCredentials,
@@ -22,6 +23,8 @@ export function deployStrategyPlugins(rows: PluginRow[]): PluginRow[] {
     (plugin) =>
       plugin.trust !== 'untrusted' &&
       plugin.types.includes('deployment-type') &&
+      // The CREATE3 miner is a salt source for the Create3 strategy.
+      plugin.pluginId !== CREATE3_SALT_MINER_PLUGIN_ID &&
       Boolean(plugin.version)
   );
 }
@@ -181,6 +184,7 @@ export default function DeployConfigPanel({
   const changeKind = (value: string) => {
     if (value === 'create') write({ kind: 'create' });
     else if (value === 'create2') write({ kind: 'create2', salt: zeroSalt });
+    else if (value === 'create3') write({ kind: 'create3', salt: zeroSalt });
     else {
       const plugin = candidates.find(
         (item) => item.pluginId === value.slice(7)
@@ -198,7 +202,9 @@ export default function DeployConfigPanel({
   const updateSalt = (salt: string, chainId?: string) => {
     if (
       (salt && !hex32.test(salt)) ||
-      (strategy.kind !== 'create2' && strategy.kind !== 'plugin')
+      (strategy.kind !== 'create2' &&
+        strategy.kind !== 'create3' &&
+        strategy.kind !== 'plugin')
     )
       return;
     if (chainId) {
@@ -240,6 +246,7 @@ export default function DeployConfigPanel({
         >
           <option value="create">Create</option>
           <option value="create2">Create2</option>
+          <option value="create3">Create3 (CreateX)</option>
           {candidates.map((plugin) => (
             <option key={plugin.pluginId} value={`plugin:${plugin.pluginId}`}>
               {sanitizeDisplayText(plugin.name ?? plugin.pluginId)}
@@ -253,7 +260,14 @@ export default function DeployConfigPanel({
           Credentials removed from plugin source.
         </span>
       )}
-      {strategy.kind === 'create2' && (
+      {strategy.kind === 'create3' && (
+        <span className="text-xs text-muted">
+          Deploys through CreateX deployCreate3. The first 20 bytes of the salt
+          must be the signer (or zero for an unprotected salt), and byte 21
+          is 00 for the same address on every chain or 01 for one chain.
+        </span>
+      )}
+      {(strategy.kind === 'create2' || strategy.kind === 'create3') && (
         <SaltFields
           strategy={strategy}
           onChange={updateSalt}
@@ -355,7 +369,10 @@ function SaltFields({
   optional = false,
   chains = [],
 }: {
-  strategy: Extract<WorkflowDeployStrategy, { kind: 'create2' | 'plugin' }>;
+  strategy: Extract<
+    WorkflowDeployStrategy,
+    { kind: 'create2' | 'create3' | 'plugin' }
+  >;
   onChange: (salt: string, chainId?: string) => void;
   optional?: boolean;
   chains?: number[];

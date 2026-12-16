@@ -1,0 +1,364 @@
+import { useEffect, useMemo, useState } from 'react';
+import { getAddress, isAddress } from 'viem';
+import type {
+  Create3SaltProtection,
+  Hex32,
+  MineCreate3SaltResult,
+} from '@ignite/api';
+import { apiClient } from '../../../store/api/client';
+import { useAppDispatch, useAppSelector } from '../../../store';
+import { jobStarted, selectJob } from '../../../store/features/jobs/jobsSlice';
+import { wsSend } from '../../../store/middleware/websocket';
+import {
+  setCreate3Options,
+  setSalt,
+} from '../../../store/features/deployments/deployDraftSlice';
+import type { DraftDeployExtras } from '../../../store/features/deployments/types';
+import { apiErrorMessage } from './StrategySection';
+import {
+  create3SaltIssue,
+  estimateMiningSeconds,
+  formatDuration,
+  saltmillCommand,
+} from '../create3Salt';
+
+type Create3Strategy = Extract<
+  DraftDeployExtras['strategy'],
+  { kind: 'create3' }
+>;
+
+const PROTECTIONS: Array<{ value: Create3SaltProtection; label: string }> = [
+  {
+    value: 'sender',
+    label: 'Only my signer can deploy, same address on every chain',
+  },
+  {
+    value: 'sender-chain',
+    label: 'Only my signer can deploy, address bound to one chain',
+  },
+  { value: 'open', label: 'Anyone can deploy, same address on every chain' },
+  {
+    value: 'open-chain',
+    label: 'Anyone can deploy, address bound to one chain',
+  },
+];
+// Prefixes past this length need an explicit confirmation before mining.
+const CONFIRM_PREFIX_LENGTH = 9;
+const ESTIMATE_LENGTHS = [4, 6, 8, 10];
+
+export default function Create3SaltSection({
+  stepId,
+  strategy,
+  signer,
+  chainIds,
+}: {
+  stepId: string;
+  strategy: Create3Strategy;
+  signer?: string;
+  chainIds: number[];
+}) {
+  const dispatch = useAppDispatch();
+  const source = strategy.saltSource ?? 'own';
+  const protection = strategy.protection ?? 'sender';
+  const prefix = (strategy.prefix ?? '').replace(/^0x/i, '');
+  const chainBound =
+    protection === 'sender-chain' || protection === 'open-chain';
+  const needsSigner = protection === 'sender' || protection === 'sender-chain';
+  const mineChain = chainIds[0];
+  const [rate, setRate] = useState<number>();
+  const [rateError, setRateError] = useState<string>();
+  const [jobId, setJobId] = useState<string>();
+  const [mineError, setMineError] = useState<string>();
+  const [confirmed, setConfirmed] = useState(false);
+  const job = useAppSelector((state) =>
+    jobId ? selectJob(state, jobId) : undefined
+  );
+  const update = (
+    options: Parameters<typeof setCreate3Options>[0]['options']
+  ) => dispatch(setCreate3Options({ stepId, options }));
+
+  useEffect(() => {
+    if (source !== 'mine' || rate !== undefined) return;
+    let live = true;
+    apiClient
+      .request('benchmarkCreate3Salt', {})
+      .then((response) => {
+        if (!live) return;
+        if ('data' in response) setRate(response.data.saltsPerSecond);
+        else setRateError(response.message);
+      })
+      .catch((reason) => live && setRateError(apiErrorMessage(reason)));
+    return () => {
+      live = false;
+    };
+  }, [source, rate]);
+
+  useEffect(() => {
+    if (!jobId || !job) return;
+    if (job.state === 'failed')
+      setMineError(job.error?.message ?? 'Mining failed');
+    if (job.state !== 'succeeded') return;
+    let live = true;
+    // Terminal state frames carry no result; fetch the record for it.
+    apiClient
+      .request('getJob', { params: { jobId } })
+      .then((response) => {
+        if (!live || !('data' in response)) return;
+        const result = response.data.job.result as
+          | MineCreate3SaltResult
+          | undefined;
+        if (result?.salt)
+          dispatch(setSalt({ stepId, salt: result.salt as Hex32 }));
+      })
+      .catch((reason) => live && setMineError(apiErrorMessage(reason)));
+    return () => {
+      live = false;
+    };
+  }, [dispatch, job, jobId, stepId]);
+
+  const issue = useMemo(
+    () => (strategy.salt ? create3SaltIssue(strategy.salt, signer) : undefined),
+    [strategy.salt, signer]
+  );
+  const prefixValid = /^[0-9a-fA-F]{1,40}$/.test(prefix);
+  const longPrefix = prefix.length >= CONFIRM_PREFIX_LENGTH;
+  const running = job?.state === 'queued' || job?.state === 'running';
+  const progress = job?.logTail
+    .filter((line) => line.includes('salts tried'))
+    .at(-1);
+  const command = saltmillCommand({
+    prefix: prefix || '00000000',
+    protection,
+    caller: signer,
+    chainId: mineChain,
+  });
+  const signerMissing = needsSigner && !(signer && isAddress(signer));
+
+  const mine = async () => {
+    setMineError(undefined);
+    try {
+      const response = await apiClient.request('mineCreate3Salt', {
+        body: {
+          prefix,
+          protection,
+          ...(needsSigner && signer ? { caller: getAddress(signer) } : {}),
+          chainId: mineChain ?? 1,
+        },
+      });
+      if (!('data' in response)) throw new Error(response.message);
+      dispatch(
+        jobStarted({
+          jobId: response.data.jobId,
+          type: 'create3.mine',
+          params: {},
+        })
+      );
+      dispatch(wsSend({ type: 'subscribe', jobId: response.data.jobId }));
+      setJobId(response.data.jobId);
+    } catch (reason) {
+      setMineError(apiErrorMessage(reason));
+    }
+  };
+  const cancel = () => {
+    if (jobId)
+      void apiClient
+        .request('cancelJob', { params: { jobId } })
+        .catch(() => undefined);
+  };
+
+  return (
+    <div className="grid gap-3">
+      <div
+        className="flex gap-4 text-sm"
+        role="radiogroup"
+        aria-label="Salt source"
+      >
+        <label className="flex gap-2 items-center">
+          <input
+            type="radio"
+            checked={source === 'own'}
+            onChange={() => update({ saltSource: 'own' })}
+          />
+          Provide my own salt
+        </label>
+        <label className="flex gap-2 items-center">
+          <input
+            type="radio"
+            checked={source === 'mine'}
+            onChange={() => update({ saltSource: 'mine' })}
+          />
+          Let Ignite mine it
+        </label>
+      </div>
+      <label className="grid gap-1">
+        <span className="eyebrow">Salt protection</span>
+        <select
+          className="input-glass"
+          value={protection}
+          onChange={(event) =>
+            update({ protection: event.target.value as Create3SaltProtection })
+          }
+        >
+          {PROTECTIONS.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+        {(protection === 'open' || protection === 'open-chain') && (
+          <span className="text-xs text-warn">
+            Anyone who sees this salt can deploy different code to the address
+            first.
+          </span>
+        )}
+      </label>
+      <label className="grid gap-1">
+        <span className="eyebrow">Address prefix</span>
+        <input
+          className="input-glass mono-data"
+          value={strategy.prefix ?? ''}
+          placeholder="00000000"
+          onChange={(event) => update({ prefix: event.target.value.trim() })}
+        />
+        {prefix && !prefixValid && (
+          <span className="text-xs text-err">Use 1 to 40 hex characters.</span>
+        )}
+      </label>
+      {source === 'own' && (
+        <>
+          <label className="grid gap-1">
+            <span className="eyebrow">Salt</span>
+            <input
+              className="input-glass mono-data"
+              value={strategy.salt ?? ''}
+              placeholder="0x… (32 bytes)"
+              onChange={(event) =>
+                dispatch(
+                  setSalt({
+                    stepId,
+                    salt: (event.target.value || undefined) as
+                      | Hex32
+                      | undefined,
+                  })
+                )
+              }
+            />
+          </label>
+          <div className="card-milky p-3 grid gap-2 text-xs">
+            <span>
+              Mining natively with saltmill uses your GPU and every CPU core,
+              which is much faster than mining in Ignite. Install it with{' '}
+              <code className="mono-data">cargo install saltmill</code>, then
+              run:
+            </span>
+            <code className="mono-data break-all select-all">{command}</code>
+            {signerMissing && (
+              <span className="text-warn">
+                Pick a signer first: a signer-only salt starts with the signer
+                address.
+              </span>
+            )}
+          </div>
+        </>
+      )}
+      {source === 'mine' && (
+        <div className="grid gap-2 text-xs">
+          <span className="text-warn">
+            The longer the prefix, the longer it takes to mine: each extra hex
+            character multiplies the expected time by 16.
+          </span>
+          {rate !== undefined ? (
+            <ul className="grid gap-1">
+              {[
+                ...new Set([
+                  ...ESTIMATE_LENGTHS,
+                  ...(prefixValid ? [prefix.length] : []),
+                ]),
+              ]
+                .sort((a, b) => a - b)
+                .map((length) => (
+                  <li
+                    key={length}
+                    className={
+                      length === prefix.length ? 'font-medium' : 'text-muted'
+                    }
+                  >
+                    {length} hex characters: about{' '}
+                    {formatDuration(estimateMiningSeconds(length, rate))}
+                  </li>
+                ))}
+              <li className="text-muted">
+                Measured in Ignite at {(rate / 1e6).toFixed(1)}M salts per
+                second.
+              </li>
+            </ul>
+          ) : (
+            <span className="text-muted">
+              {rateError
+                ? `Could not measure the mining rate: ${rateError}`
+                : 'Measuring the mining rate…'}
+            </span>
+          )}
+          {longPrefix && !running && (
+            <label className="flex gap-2 items-center">
+              <input
+                type="checkbox"
+                checked={confirmed}
+                onChange={(event) => setConfirmed(event.target.checked)}
+              />
+              I understand this prefix can take hours or longer to mine in
+              Ignite.
+            </label>
+          )}
+          <div className="flex gap-2 items-center">
+            {running ? (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={cancel}
+              >
+                Cancel mining
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={
+                  !prefixValid || signerMissing || (longPrefix && !confirmed)
+                }
+                onClick={() => void mine()}
+              >
+                Mine salt
+              </button>
+            )}
+            {running && (
+              <span className="text-muted">
+                {progress ?? 'Starting the miner…'}
+              </span>
+            )}
+            {job?.state === 'cancelled' && (
+              <span className="text-muted">Mining cancelled.</span>
+            )}
+          </div>
+          {signerMissing && (
+            <span className="text-warn">
+              Pick a signer first: a signer-only salt starts with the signer
+              address.
+            </span>
+          )}
+          {chainBound && chainIds.length > 1 && (
+            <span className="text-muted">
+              A chain-bound salt is mined for chain {mineChain}; set per-chain
+              salts for the others.
+            </span>
+          )}
+          {mineError && <span className="text-err">{mineError}</span>}
+          {strategy.salt && (
+            <span className="mono-data break-all">Salt: {strategy.salt}</span>
+          )}
+        </div>
+      )}
+      {issue && <span className="text-xs text-err">{issue}</span>}
+    </div>
+  );
+}

@@ -195,6 +195,16 @@ function deployStepFromDraft(
         ...(extras.acknowledged ? { acknowledgeDeployed: { ...extras.acknowledged } } : {}),
       },
     };
+  } else if (strategy?.kind === 'create3') {
+    if (!strategy.salt) throw new Error(`Create3 step ${step.id} needs a salt`);
+    strategyField = {
+      strategy: {
+        kind: 'create3',
+        salt: strategy.salt,
+        ...(strategy.saltPerChain ? { saltPerChain: { ...strategy.saltPerChain } } : {}),
+        ...(extras.acknowledged ? { acknowledgeDeployed: { ...extras.acknowledged } } : {}),
+      },
+    };
   } else if (strategy?.kind === 'plugin') {
     const prepared = Object.fromEntries(
       Object.entries(extras.prepared ?? {}).map(([chainId, prepared]) => [

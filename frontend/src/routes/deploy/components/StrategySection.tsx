@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { keccak256, stringToHex } from 'viem';
-import type { DeploymentTypeInfo } from '@ignite/api';
+import { CREATE3_SALT_MINER_PLUGIN_ID, type DeploymentTypeInfo } from '@ignite/api';
 import { ApiError } from '@ignite/api/client';
 import Select from '../../../components/Select';
 import { apiClient } from '../../../store/api/client';
@@ -15,6 +15,7 @@ import {
 import { draftToPlanFragment } from '../planFromDraft';
 import { replaceIdsForDisplay } from '../../../utils/displayText';
 import { partitionDeterministicChains } from '../pointerEligibility';
+import Create3SaltSection from './Create3SaltSection';
 
 export function apiErrorMessage(reason: unknown): string {
   return reason instanceof ApiError
@@ -42,6 +43,15 @@ export default function StrategySection({ stepId }: { stepId: string }) {
     draft,
     stepId
   );
+  const firstChain = String(draft.chains[0] ?? '');
+  const signer = (
+    (planStep?.kind === 'deploy'
+      ? (planStep.signerOverride?.perChain?.[firstChain] ??
+        planStep.signerOverride?.global)
+      : undefined) ??
+    draft.signers.perChain?.[firstChain] ??
+    draft.signers.global
+  )?.address;
   const [types, setTypes] = useState<DeploymentTypeInfo[]>([]);
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(false);
@@ -49,7 +59,14 @@ export default function StrategySection({ stepId }: { stepId: string }) {
     void apiClient
       .request('listDeploymentTypes', {})
       .then((response) => {
-        if ('data' in response) setTypes(response.data.deploymentTypes);
+        // The CREATE3 miner is a salt source for the Create3 strategy, not a
+        // CREATE2 deployment type of its own.
+        if ('data' in response)
+          setTypes(
+            response.data.deploymentTypes.filter(
+              (item) => item.pluginId !== CREATE3_SALT_MINER_PLUGIN_ID
+            )
+          );
       })
       .catch(() => undefined);
   }, []);
@@ -60,6 +77,8 @@ export default function StrategySection({ stepId }: { stepId: string }) {
       dispatch(setStrategy({ stepId, strategy: { kind: 'create' } }));
     else if (value === 'create2')
       dispatch(setStrategy({ stepId, strategy: { kind: 'create2' } }));
+    else if (value === 'create3')
+      dispatch(setStrategy({ stepId, strategy: { kind: 'create3' } }));
     else
       dispatch(
         setStrategy({
@@ -79,6 +98,7 @@ export default function StrategySection({ stepId }: { stepId: string }) {
           steps: fragment.steps,
           stepId,
           chainIds: staticChains,
+          signers: draft.signers,
         },
       });
       if (!('data' in response)) throw new Error(response.message);
@@ -111,6 +131,7 @@ export default function StrategySection({ stepId }: { stepId: string }) {
           options={[
             { value: 'create', label: 'Create' },
             { value: 'create2', label: 'Create2' },
+            { value: 'create3', label: 'Create3 (CreateX)' },
             ...types.map((item) => ({
               value: `plugin:${item.pluginId}`,
               label: item.label,
@@ -188,6 +209,14 @@ export default function StrategySection({ stepId }: { stepId: string }) {
           )}
         </>
       )}
+      {strategy.kind === 'create3' && (
+        <Create3SaltSection
+          stepId={stepId}
+          strategy={strategy}
+          signer={signer}
+          chainIds={draft.chains}
+        />
+      )}
       {plugin?.params.map((field) => {
         const value =
           strategy.kind === 'plugin' ? strategy.params?.[field.key] : undefined;
@@ -248,7 +277,7 @@ export default function StrategySection({ stepId }: { stepId: string }) {
               ? 'Preparing…'
               : staticPrepared.length > 0
                 ? 'Re-mine'
-                : strategy.kind === 'create2'
+                : strategy.kind === 'create2' || strategy.kind === 'create3'
                   ? 'Predict addresses'
                   : 'Mine'}
           </button>
