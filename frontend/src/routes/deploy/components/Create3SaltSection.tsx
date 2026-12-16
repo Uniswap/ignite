@@ -85,14 +85,25 @@ export default function Create3SaltSection({
   // navigating away, including one that finished in the meantime.
   const knownJobId = useAppSelector(
     (state) =>
-      Object.values(state.jobs.byId).find(
-        (item) =>
-          item.type === 'create3.mine' &&
-          (item.params as { stepId?: unknown }).stepId === stepId &&
-          !handledJobs.has(item.id)
-      )?.id
+      Object.values(state.jobs.byId)
+        .filter(
+          (item) =>
+            item.type === 'create3.mine' &&
+            (item.params as { stepId?: unknown }).stepId === stepId &&
+            item.state !== 'cancelled' &&
+            !handledJobs.has(item.id)
+        )
+        .at(-1)?.id
   );
   const jobId = startedJobId ?? knownJobId;
+  // Another step's job holding the miner: shown so it can be cancelled, never
+  // applied here.
+  const [busyJobId, setBusyJobId] = useState<string>();
+  const busyJob = useAppSelector((state) =>
+    busyJobId ? selectJob(state, busyJobId) : undefined
+  );
+  const busyRunning =
+    busyJob?.state === 'queued' || busyJob?.state === 'running';
   const job = useAppSelector((state) =>
     jobId ? selectJob(state, jobId) : undefined
   );
@@ -100,8 +111,18 @@ export default function Create3SaltSection({
     options: Parameters<typeof setCreate3Options>[0]['options']
   ) => dispatch(setCreate3Options({ stepId, options }));
 
+  const anyMining = useAppSelector((state) =>
+    Object.values(state.jobs.byId).some(
+      (item) =>
+        item.type === 'create3.mine' &&
+        (item.state === 'queued' || item.state === 'running')
+    )
+  );
   useEffect(() => {
-    if (source !== 'mine' || rate !== undefined) return;
+    // Measuring while the miner holds the cores would read low; core refuses,
+    // and this retries once mining ends.
+    if (source !== 'mine' || rate !== undefined || anyMining) return;
+    setRateError(undefined);
     let live = true;
     apiClient
       .request('benchmarkCreate3Salt', {})
@@ -114,7 +135,7 @@ export default function Create3SaltSection({
     return () => {
       live = false;
     };
-  }, [source, rate]);
+  }, [source, rate, anyMining]);
 
   const jobState = job?.state;
   useEffect(() => {
@@ -133,8 +154,18 @@ export default function Create3SaltSection({
           throw new Error(record.error?.message ?? 'Mining failed');
         const { result, params } = record as unknown as {
           result?: MineCreate3SaltResult;
-          params: { prefix?: string; protection?: string; chainId?: number };
+          params: {
+            stepId?: string;
+            prefix?: string;
+            protection?: string;
+            chainId?: number;
+          };
         };
+        if (params.stepId !== stepId) return;
+        if (source !== 'mine')
+          throw new Error(
+            'Mining finished after switching to your own salt; it was not applied'
+          );
         if (!result?.salt) throw new Error('Mining finished without a salt');
         if (params.prefix !== prefix || params.protection !== protection)
           throw new Error(
@@ -163,9 +194,13 @@ export default function Create3SaltSection({
     jobState,
     prefix,
     protection,
+    source,
     stepId,
     strategy.salt,
   ]);
+  useEffect(() => {
+    if (jobId && jobState === 'cancelled') handledJobs.add(jobId);
+  }, [jobId, jobState]);
 
   const issue = useMemo(
     () => (strategy.salt ? create3SaltIssue(strategy.salt, signer) : undefined),
@@ -203,7 +238,7 @@ export default function Create3SaltSection({
           ?.jobId;
         if (typeof busy === 'string') {
           dispatch(wsSend({ type: 'subscribe', jobId: busy }));
-          setStartedJobId(busy);
+          setBusyJobId(busy);
         }
         throw new Error(response.message);
       }
@@ -220,10 +255,10 @@ export default function Create3SaltSection({
       setMineError(apiErrorMessage(reason));
     }
   };
-  const cancel = () => {
-    if (jobId)
+  const cancel = (id: string | undefined) => {
+    if (id)
       void apiClient
-        .request('cancelJob', { params: { jobId } })
+        .request('cancelJob', { params: { jobId: id } })
         .catch(() => undefined);
   };
 
@@ -376,7 +411,7 @@ export default function Create3SaltSection({
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={cancel}
+                onClick={() => cancel(jobId)}
               >
                 Cancel mining
               </button>
@@ -431,6 +466,18 @@ export default function Create3SaltSection({
             </label>
           )}
           {mineError && <span className="text-err">{mineError}</span>}
+          {busyRunning && !running && (
+            <span className="flex gap-2 items-center">
+              Another step is mining a salt.
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => cancel(busyJobId)}
+              >
+                Cancel that job
+              </button>
+            </span>
+          )}
           {strategy.salt && (
             <span className="mono-data break-all">Salt: {strategy.salt}</span>
           )}

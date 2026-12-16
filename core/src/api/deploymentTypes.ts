@@ -49,7 +49,11 @@ export function createDeploymentTypeHandlers(deps?: Partial<DeploymentTypeHandle
     },
     benchmarkCreate3Salt: async (_request: FastifyRequest, reply: FastifyReply): Promise<IApiResponse<BenchmarkCreate3SaltData>> => {
       try { return reply.status(200).send({ data: { saltsPerSecond: await measuredRate() } }); }
-      catch (error) { return sendCaughtError(reply, error, 'DEPLOYMENT_TYPE_OP_FAILED' as never, 'Failed to benchmark salt mining'); }
+      catch (error) {
+        if (error instanceof IgniteError && error.code === 'CREATE3_MINE_BUSY')
+          return reply.status(409).send({ statusCode: 409, error: 'Conflict', code: error.code, message: error.message } satisfies IApiError);
+        return sendCaughtError(reply, error, 'DEPLOYMENT_TYPE_OP_FAILED' as never, 'Failed to benchmark salt mining');
+      }
     },
   } as const;
 }

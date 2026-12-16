@@ -1163,7 +1163,10 @@ export class DeployEngine {
                 : predictCreate2Address(salt, initcodeHashOf(initcode));
               jit = { predictedAddress, salt, notes: [] };
             }
-          } catch (error) { throw coded('estimation', error instanceof Error ? error.message : String(error)); }
+          } catch (error) {
+            if ((error as { code?: string }).code === 'CREATE3_SALT_SENDER_MISMATCH') throw coded('signer-mismatch', (error as Error).message);
+            throw coded('estimation', error instanceof Error ? error.message : String(error));
+          }
         }
         if (!predictedAddress) throw coded('pointer-unresolved', `Create2 step ${step.id} has no predicted address`);
         if (!dynamic) {

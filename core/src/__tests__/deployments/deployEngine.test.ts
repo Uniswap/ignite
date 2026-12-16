@@ -496,6 +496,18 @@ describe('DeployEngine', () => {
     expect(harness.executed).toHaveLength(0);
   });
 
+  it('pauses a create3 step whose committed address does not match this signer and chain', async () => {
+    const salt = `0x${'00'.repeat(20)}01${'00'.repeat(10)}0a` as `0x${string}`;
+    const plan = makePlan({ chains: [1], steps: [{ id: 'step-1', kind: 'deploy', contractId: 'c1', strategy: { kind: 'create3', salt } }] });
+    const harness = makeEngine({
+      validate: async () => ({ ...validated(plan), predicted: { '1': { 'step-1': { salt, initcodeHash: initcodeHashOf('0x6000'), predictedAddress: predictCreate3Address(salt, ADDRESS, 2) } } } }),
+      getCode: async () => '0x',
+    });
+    const run = await launchDefault(harness, plan);
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'signer-mismatch', 'create3 commitment mismatch paused');
+    expect(harness.executed).toHaveLength(0);
+  });
+
   it('never accepts existing code at a create3 address', async () => {
     const salt = `${ADDRESS.toLowerCase()}00${'00'.repeat(10)}08` as `0x${string}`;
     const initcodeHash = initcodeHashOf('0x6000'); const predictedAddress = predictCreate3Address(salt, ADDRESS, 1);

@@ -324,6 +324,15 @@ describe('create3 mining routes', () => {
     expect(second.sent.body).toEqual({ data: { saltsPerSecond: 1000 } });
   });
 
+  it('refuses to benchmark while mining with a 409', async () => {
+    const execute = vi.fn<ExecutePlugin>();
+    const handlers = createDeploymentTypeHandlers({ execute, jobs: { start: vi.fn(), list: vi.fn(() => [{ id: 'busy', type: 'create3.mine' }]) } as never });
+    const response = reply();
+    await handlers.benchmarkCreate3Salt({} as never, response.value as never);
+    expect(response.sent).toMatchObject({ status: 409, body: { code: 'CREATE3_MINE_BUSY' } });
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it('refuses a second mining job while one is running', async () => {
     const start = vi.fn(() => ({ id: 'new' }));
     const handlers = createDeploymentTypeHandlers({
