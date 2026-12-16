@@ -395,6 +395,8 @@ export class DeployEngine {
         const predicted = lane.steps[lane.pause.stepIndex].predictedAddress;
         if (pausedStep?.kind !== 'deploy' || !predicted)
           throw new IgniteError('Only a deterministic deployment can be accepted', ErrorCodes.ILLEGAL_RESOLVE);
+        if (pausedStep.strategy?.kind === 'create3')
+          throw new IgniteError('Code at a CREATE3 address cannot be confirmed as this deployment; use a different salt', ErrorCodes.ILLEGAL_RESOLVE);
         const code = await this.deps.getCode((await this.rpcFor(run, chainId)).url, predicted);
         if (!code || code === '0x') {
           await this.mutate(profileId, runId, (current) => {

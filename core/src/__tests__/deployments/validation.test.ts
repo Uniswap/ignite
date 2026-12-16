@@ -208,7 +208,12 @@ describe('validatePlan', () => {
       const ready = await validatePlan(c3(), { '1': 'rpc-1' }, createXDeps(createX));
       expect(ready.report.chains['1'].create2).toMatchObject({ ok: true, message: 'CreateX and predicted addresses are ready', details: { predicted: { 'deploy-token': { predictedAddress: predicted } } } });
       const taken = await validatePlan(c3(), { '1': 'rpc-1' }, createXDeps({ ...createX, [predicted.toLowerCase()]: '0x6000' }));
-      expect(taken.report.chains['1'].create2).toMatchObject({ ok: false, code: 'CREATE2_ALREADY_DEPLOYED', details: { predictedAddress: predicted } });
+      expect(taken.report.chains['1'].create2).toMatchObject({ ok: false, blocking: true, code: 'CREATE3_ADDRESS_OCCUPIED', details: { predictedAddress: predicted } });
+      // An acknowledgement cannot clear it: the address says nothing about the code there.
+      const acknowledged = c3();
+      (acknowledged.steps[0] as { strategy: { acknowledgeDeployed?: unknown } }).strategy.acknowledgeDeployed = { '1': { predictedAddress: predicted, initcodeHash: `0x${'ab'.repeat(32)}` } };
+      const stillTaken = await validatePlan(acknowledged, { '1': 'rpc-1' }, createXDeps({ ...createX, [predicted.toLowerCase()]: '0x6000' }));
+      expect(stillTaken.report.chains['1'].create2).toMatchObject({ ok: false, code: 'CREATE3_ADDRESS_OCCUPIED' });
     });
   });
 

@@ -11,6 +11,7 @@ import {
   type ExecutePlugin,
 } from '../../deployments/create3Mining.js';
 import { predictCreate3Address } from '../../deployments/create3.js';
+import { createDeploymentTypeHandlers } from '../../api/deploymentTypes.js';
 import {
   Create3SaltmillPlugin,
   parseBenchmark,
@@ -281,4 +282,66 @@ describe('create3-saltmill plugin', () => {
     },
     180_000
   );
+});
+
+describe('create3 mining routes', () => {
+  const reply = () => {
+    const sent: { status?: number; body?: unknown } = {};
+    const value = {
+      status: (code: number) => {
+        sent.status = code;
+        return value;
+      },
+      send: (body: unknown) => {
+        sent.body = body;
+        return value;
+      },
+    };
+    return { value, sent };
+  };
+
+  it('measures the rate once and shares it across callers', async () => {
+    const execute = vi.fn<ExecutePlugin>(async () => ({
+      success: true,
+      data: {
+        salt: `0x${'0'.repeat(64)}`,
+        predictedAddress: `0x${'0'.repeat(40)}`,
+        notes: ['salts_per_second=1000'],
+      },
+    }));
+    const handlers = createDeploymentTypeHandlers({
+      execute,
+      jobs: { start: vi.fn(), list: vi.fn(() => []) } as never,
+    });
+    const first = reply();
+    const second = reply();
+    await Promise.all([
+      handlers.benchmarkCreate3Salt({} as never, first.value as never),
+      handlers.benchmarkCreate3Salt({} as never, second.value as never),
+    ]);
+    await handlers.benchmarkCreate3Salt({} as never, reply().value as never);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(second.sent.body).toEqual({ data: { saltsPerSecond: 1000 } });
+  });
+
+  it('refuses a second mining job while one is running', async () => {
+    const start = vi.fn(() => ({ id: 'new' }));
+    const handlers = createDeploymentTypeHandlers({
+      execute: vi.fn(),
+      jobs: {
+        start,
+        list: vi.fn(() => [{ id: 'busy', type: 'create3.mine' }]),
+      } as never,
+    });
+    const response = reply();
+    await handlers.mineCreate3Salt(
+      { body: request } as never,
+      response.value as never
+    );
+    expect(response.sent).toMatchObject({
+      status: 409,
+      body: { code: 'CREATE3_MINE_BUSY', details: { jobId: 'busy' } },
+    });
+    expect(start).not.toHaveBeenCalled();
+  });
 });

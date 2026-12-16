@@ -1088,6 +1088,14 @@ async function validateCreate2(
         }
       }
       const code = await client.getCode({ address: current.predictedAddress });
+      if (code && code !== '0x' && strategy.kind === 'create3')
+        return {
+          item: failure(
+            'CREATE3_ADDRESS_OCCUPIED',
+            `Code already exists at ${current.predictedAddress}. A CREATE3 address does not depend on the contract, so it cannot be confirmed as this deployment; use a different salt`,
+            { stepId: step.id, predictedAddress: current.predictedAddress }
+          ),
+        };
       if (code && code !== '0x' && !ackIsFresh(strategy, chainId, current))
         return {
           item: failure(

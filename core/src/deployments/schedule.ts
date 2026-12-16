@@ -149,6 +149,9 @@ export async function buildChainPredictions(plan: DeploymentPlan, frozen: Frozen
 }
 
 export function ackIsFresh(strategy: Exclude<NonNullable<DeployStep['strategy']>, { kind: 'create' }>, chainId: number, current: { predictedAddress: Hex; initcodeHash: Hex32 }): boolean {
+  // A CREATE3 address does not commit to the initcode, so code already there
+  // proves nothing about what was deployed: it is never accepted as ours.
+  if (strategy.kind === 'create3') return false;
   const ack = strategy.acknowledgeDeployed?.[String(chainId)];
   return Boolean(ack && ack.predictedAddress.toLowerCase() === current.predictedAddress.toLowerCase() && ack.initcodeHash.toLowerCase() === current.initcodeHash.toLowerCase());
 }

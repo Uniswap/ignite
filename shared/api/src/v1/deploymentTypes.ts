@@ -51,6 +51,8 @@ export type Create3SaltProtection = 'sender' | 'sender-chain' | 'open' | 'open-c
 export const Create3SaltProtectionSchema = z.enum(['sender', 'sender-chain', 'open', 'open-chain']) satisfies z.ZodType<Create3SaltProtection>;
 
 export interface MineCreate3SaltRequest {
+  /** Deploy step the salt is for, so the UI can find the job again. */
+  stepId?: string;
   prefix: string;
   protection: Create3SaltProtection;
   caller?: string;
@@ -61,6 +63,7 @@ export interface BenchmarkCreate3SaltData { saltsPerSecond: number }
 
 export const MineCreate3SaltRequestSchema = createRequestSchema<MineCreate3SaltRequest>('MineCreate3SaltRequestSchema')(
   z.object({
+    stepId: z.string().min(1).max(256).optional(),
     prefix: z.string().regex(/^(0x)?[0-9a-fA-F]{1,40}$/),
     protection: Create3SaltProtectionSchema,
     caller: z.string().regex(/^0x[0-9a-fA-F]{40}$/).optional(),
