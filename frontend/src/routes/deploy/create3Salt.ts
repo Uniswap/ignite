@@ -62,3 +62,16 @@ export function create3SaltIssue(
       : 'Pick a signer to check this salt: its first 20 bytes must be the signer or zero.';
   return undefined;
 }
+
+/**
+ * Warns about what the salt bytes themselves allow, whatever protection the
+ * form says: a zero head lets anyone deploy to the address, and flag 00 makes
+ * that address the same on every chain.
+ */
+export function create3SaltWarning(salt: string): string | undefined {
+  if (!/^0x[0-9a-fA-F]{64}$/.test(salt)) return undefined;
+  if (salt.slice(2, 42) !== ZERO_ADDRESS) return undefined;
+  return salt.slice(42, 44) === '00'
+    ? 'This salt is not tied to a signer: anyone who sees it can deploy different code to this address first, on any chain.'
+    : 'This salt is not tied to a signer: anyone who sees it can deploy different code to this address on this chain first.';
+}

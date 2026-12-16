@@ -176,38 +176,20 @@ export default function StrategySection({ stepId }: { stepId: string }) {
             </div>
           </label>
           {draft.chains.length > 1 && (
-            <details className="text-xs">
-              <summary className="text-muted cursor-pointer">
-                Per-chain salt
-              </summary>
-              <div className="grid gap-3 mt-2">
-                {draft.chains.map((chainId) => (
-                  <label key={chainId} className="card-milky p-3 grid gap-1">
-                    <span className="font-medium">
-                      {chains.find((chain) => chain.chainId === chainId)
-                        ?.name ?? chainId}
-                    </span>
-                    <input
-                      className="input-glass"
-                      value={strategy.saltPerChain?.[String(chainId)] ?? ''}
-                      placeholder="Use global salt"
-                      onChange={(event) =>
-                        dispatch(
-                          setSaltPerChain({
-                            stepId,
-                            chainId,
-                            salt: (event.target.value || undefined) as
-                              `0x${string}` | undefined,
-                          })
-                        )
-                      }
-                    />
-                  </label>
-                ))}
-              </div>
-            </details>
+            <PerChainSalts
+              stepId={stepId}
+              chainIds={draft.chains}
+              saltPerChain={strategy.saltPerChain}
+            />
           )}
         </>
+      )}
+      {strategy.kind === 'create3' && draft.chains.length > 1 && (
+        <PerChainSalts
+          stepId={stepId}
+          chainIds={draft.chains}
+          saltPerChain={strategy.saltPerChain}
+        />
       )}
       {strategy.kind === 'create3' && (
         <Create3SaltSection
@@ -215,6 +197,7 @@ export default function StrategySection({ stepId }: { stepId: string }) {
           strategy={strategy}
           signer={signer}
           chainIds={draft.chains}
+          predicted={staticPrepared}
         />
       )}
       {plugin?.params.map((field) => {
@@ -304,5 +287,49 @@ export default function StrategySection({ stepId }: { stepId: string }) {
           </p>
         ))}
     </section>
+  );
+}
+
+function PerChainSalts({
+  stepId,
+  chainIds,
+  saltPerChain,
+}: {
+  stepId: string;
+  chainIds: number[];
+  saltPerChain?: Record<string, `0x${string}`>;
+}) {
+  const dispatch = useAppDispatch();
+  const chains = useAppSelector((state) => state.chains.chains);
+  return (
+    <details className="text-xs">
+      <summary className="text-muted cursor-pointer">Per-chain salt</summary>
+      <div className="grid gap-3 mt-2">
+        {chainIds.map((chainId) => (
+          <label key={chainId} className="card-milky p-3 grid gap-1">
+            <span className="font-medium">
+              {chains.find((chain) => chain.chainId === chainId)?.name ??
+                chainId}
+            </span>
+            <input
+              className="input-glass"
+              value={saltPerChain?.[String(chainId)] ?? ''}
+              placeholder="Use global salt"
+              onChange={(event) =>
+                dispatch(
+                  setSaltPerChain({
+                    stepId,
+                    chainId,
+                    salt: (event.target.value || undefined) as
+                      | `0x${string}`
+                      | undefined,
+                  })
+                )
+              }
+            />
+          </label>
+        ))}
+      </div>
+    </details>
   );
 }

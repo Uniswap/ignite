@@ -7,16 +7,22 @@ import type {
 } from '@ignite/api';
 import { apiClient } from '../../../store/api/client';
 import { useAppDispatch, useAppSelector } from '../../../store';
-import { jobStarted, selectJob } from '../../../store/features/jobs/jobsSlice';
+import {
+  jobStarted,
+  selectActiveJobs,
+  selectJob,
+} from '../../../store/features/jobs/jobsSlice';
 import { wsSend } from '../../../store/middleware/websocket';
 import {
   setCreate3Options,
   setSalt,
+  setSaltPerChain,
 } from '../../../store/features/deployments/deployDraftSlice';
 import type { DraftDeployExtras } from '../../../store/features/deployments/types';
 import { apiErrorMessage } from './StrategySection';
 import {
   create3SaltIssue,
+  create3SaltWarning,
   estimateMiningSeconds,
   formatDuration,
   saltmillCommand,
@@ -51,11 +57,13 @@ export default function Create3SaltSection({
   strategy,
   signer,
   chainIds,
+  predicted,
 }: {
   stepId: string;
   strategy: Create3Strategy;
   signer?: string;
   chainIds: number[];
+  predicted: Array<[string, { predictedAddress: string }]>;
 }) {
   const dispatch = useAppDispatch();
   const source = strategy.saltSource ?? 'own';
@@ -64,12 +72,26 @@ export default function Create3SaltSection({
   const chainBound =
     protection === 'sender-chain' || protection === 'open-chain';
   const needsSigner = protection === 'sender' || protection === 'sender-chain';
-  const mineChain = chainIds[0];
+  const [chainChoice, setChainChoice] = useState<number>();
+  const mineChain =
+    chainChoice !== undefined && chainIds.includes(chainChoice)
+      ? chainChoice
+      : chainIds[0];
   const [rate, setRate] = useState<number>();
   const [rateError, setRateError] = useState<string>();
-  const [jobId, setJobId] = useState<string>();
+  const [startedJobId, setStartedJobId] = useState<string>();
   const [mineError, setMineError] = useState<string>();
   const [confirmed, setConfirmed] = useState(false);
+  // Core runs one mining job at a time; reattach to it after navigating away.
+  const activeJobId = useAppSelector(
+    (state) =>
+      selectActiveJobs(state).find(
+        (item) =>
+          item.type === 'create3.mine' &&
+          (item.params as { stepId?: unknown }).stepId === stepId
+      )?.id
+  );
+  const jobId = startedJobId ?? activeJobId;
   const job = useAppSelector((state) =>
     jobId ? selectJob(state, jobId) : undefined
   );
@@ -103,18 +125,33 @@ export default function Create3SaltSection({
     apiClient
       .request('getJob', { params: { jobId } })
       .then((response) => {
-        if (!live || !('data' in response)) return;
-        const result = response.data.job.result as
-          | MineCreate3SaltResult
-          | undefined;
-        if (result?.salt)
-          dispatch(setSalt({ stepId, salt: result.salt as Hex32 }));
+        if (!live) return;
+        if (!('data' in response)) throw new Error(response.message);
+        const { result, params } = response.data.job as {
+          result?: MineCreate3SaltResult;
+          params: { prefix?: string; protection?: string; chainId?: number };
+        };
+        if (!result?.salt) throw new Error('Mining finished without a salt');
+        if (params.prefix !== prefix || params.protection !== protection)
+          throw new Error(
+            'The prefix or protection changed while mining; mine again'
+          );
+        const salt = result.salt as Hex32;
+        if (
+          params.protection === 'sender-chain' ||
+          params.protection === 'open-chain'
+        )
+          dispatch(setSaltPerChain({ stepId, chainId: params.chainId!, salt }));
+        else dispatch(setSalt({ stepId, salt }));
+        setStartedJobId(undefined);
       })
       .catch((reason) => live && setMineError(apiErrorMessage(reason)));
     return () => {
       live = false;
     };
-  }, [dispatch, job, jobId, stepId]);
+    // Applies a finished job once; the draft inputs are read at that moment.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dispatch, job?.state, jobId, stepId]);
 
   const issue = useMemo(
     () => (strategy.salt ? create3SaltIssue(strategy.salt, signer) : undefined),
@@ -139,10 +176,11 @@ export default function Create3SaltSection({
     try {
       const response = await apiClient.request('mineCreate3Salt', {
         body: {
+          stepId,
           prefix,
           protection,
           ...(needsSigner && signer ? { caller: getAddress(signer) } : {}),
-          chainId: mineChain ?? 1,
+          chainId: mineChain!,
         },
       });
       if (!('data' in response)) throw new Error(response.message);
@@ -150,11 +188,11 @@ export default function Create3SaltSection({
         jobStarted({
           jobId: response.data.jobId,
           type: 'create3.mine',
-          params: {},
+          params: { stepId, prefix, protection, chainId: mineChain },
         })
       );
       dispatch(wsSend({ type: 'subscribe', jobId: response.data.jobId }));
-      setJobId(response.data.jobId);
+      setStartedJobId(response.data.jobId);
     } catch (reason) {
       setMineError(apiErrorMessage(reason));
     }
@@ -324,7 +362,10 @@ export default function Create3SaltSection({
                 type="button"
                 className="btn btn-secondary"
                 disabled={
-                  !prefixValid || signerMissing || (longPrefix && !confirmed)
+                  !prefixValid ||
+                  signerMissing ||
+                  mineChain === undefined ||
+                  (longPrefix && !confirmed)
                 }
                 onClick={() => void mine()}
               >
@@ -346,11 +387,25 @@ export default function Create3SaltSection({
               address.
             </span>
           )}
+          {mineChain === undefined && (
+            <span className="text-warn">Select a chain to mine for.</span>
+          )}
           {chainBound && chainIds.length > 1 && (
-            <span className="text-muted">
-              A chain-bound salt is mined for chain {mineChain}; set per-chain
-              salts for the others.
-            </span>
+            <label className="flex gap-2 items-center">
+              A chain-bound salt only works on one chain. Mine for chain
+              <select
+                className="input-glass"
+                value={mineChain}
+                onChange={(event) => setChainChoice(Number(event.target.value))}
+              >
+                {chainIds.map((chainId) => (
+                  <option key={chainId} value={chainId}>
+                    {chainId}
+                  </option>
+                ))}
+              </select>
+              then repeat for each chain.
+            </label>
           )}
           {mineError && <span className="text-err">{mineError}</span>}
           {strategy.salt && (
@@ -359,6 +414,31 @@ export default function Create3SaltSection({
         </div>
       )}
       {issue && <span className="text-xs text-err">{issue}</span>}
+      {[strategy.salt, ...Object.values(strategy.saltPerChain ?? {})]
+        .flatMap((salt) => (salt ? [create3SaltWarning(salt)] : []))
+        .filter(
+          (warning, index, all) => warning && all.indexOf(warning) === index
+        )
+        .map((warning) => (
+          <span key={warning} className="text-xs text-warn">
+            {warning}
+          </span>
+        ))}
+      {prefixValid &&
+        predicted
+          .filter(
+            ([, entry]) =>
+              !entry.predictedAddress
+                .slice(2)
+                .toLowerCase()
+                .startsWith(prefix.toLowerCase())
+          )
+          .map(([chainId, entry]) => (
+            <span key={chainId} className="text-xs text-warn">
+              Chain {chainId}: {entry.predictedAddress} does not start with 0x
+              {prefix}.
+            </span>
+          ))}
     </div>
   );
 }

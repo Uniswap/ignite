@@ -5,6 +5,7 @@ import type { DeployDraftState } from '../../../store/features/deployments/types
 import { workflowDocumentFromDraft } from '../../../store/features/deployments/workflowDraft';
 import {
   create3SaltIssue,
+  create3SaltWarning,
   estimateMiningSeconds,
   formatDuration,
   saltmillCommand,
@@ -63,6 +64,18 @@ describe('create3 salt helpers', () => {
       create3SaltIssue(UR_SALT, '0x0000000000000000000000000000000000000001')
     ).toMatch(/not the signer/);
     expect(create3SaltIssue('0x12', SIGNER)).toMatch(/32-byte/);
+  });
+});
+
+describe('create3 salt warning', () => {
+  it('warns about an unprotected salt from its bytes alone', () => {
+    expect(
+      create3SaltWarning(`0x${'00'.repeat(20)}00${'00'.repeat(10)}01`)
+    ).toMatch(/on any chain/);
+    expect(
+      create3SaltWarning(`0x${'00'.repeat(20)}01${'00'.repeat(10)}01`)
+    ).toMatch(/on this chain/);
+    expect(create3SaltWarning(UR_SALT)).toBeUndefined();
   });
 });
 
