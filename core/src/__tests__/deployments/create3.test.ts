@@ -116,6 +116,16 @@ describe('CreateX CREATE3 prediction', () => {
       );
   });
 
+  it('reproduces the address pre-mined for the next Universal Router release', () => {
+    // Expected value from CreateX computeCreate3Address on Ethereum.
+    const salt =
+      '0x2179a60856e37dfeaaca0ab043b931fe224b27b6009d300a9998a00100000009' as Hex32;
+    for (const chainId of [1, 8453, 43114])
+      expect(predictCreate3Address(salt, SIGNER, chainId)).toBe(
+        '0x000000006437CD66E942A0c21184F4d1cc196423'
+      );
+  });
+
   it('rejects the salts CreateX reverts on with InvalidSalt', () => {
     expect(() =>
       guardCreateXSalt(`${SIGNER.toLowerCase()}02${TAIL}` as Hex32, SIGNER, 1)
