@@ -7,4 +7,5 @@ RUN cargo install saltmill --version 0.3.0 --locked --root /opt/saltmill
 FROM ignite/shared:latest
 COPY --from=saltmill /opt/saltmill/bin/saltmill /usr/local/bin/saltmill
 RUN saltmill --version
+USER plugin
 CMD ["sleep", "infinity"]
