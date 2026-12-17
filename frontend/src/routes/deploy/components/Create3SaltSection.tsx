@@ -44,8 +44,8 @@ const PROTECTIONS: Array<{ value: Create3SaltProtection; label: string }> = [
     label: 'Anyone can deploy, address bound to one chain',
   },
 ];
-// Prefixes past this length need an explicit confirmation before mining.
-const CONFIRM_PREFIX_LENGTH = 9;
+// The plugin stops saltmill after this long, under core's plugin exec timeout.
+const MINING_TIME_LIMIT_SECONDS = 14 * 60;
 const ESTIMATE_LENGTHS = [4, 6, 8, 10];
 // Mining jobs whose outcome this session already applied or reported, so a
 // remount does not apply a finished job twice.
@@ -80,7 +80,6 @@ export default function Create3SaltSection({
   const [rateError, setRateError] = useState<string>();
   const [startedJobId, setStartedJobId] = useState<string>();
   const [mineError, setMineError] = useState<string>();
-  const [confirmed, setConfirmed] = useState(false);
   // Core runs one mining job at a time; reattach to this step's job after
   // navigating away, including one that finished in the meantime.
   const knownJobId = useAppSelector(
@@ -207,7 +206,12 @@ export default function Create3SaltSection({
     [strategy.salt, signer]
   );
   const prefixValid = /^[0-9a-fA-F]{1,40}$/.test(prefix);
-  const longPrefix = prefix.length >= CONFIRM_PREFIX_LENGTH;
+  // Past the time limit most runs end without a hit, so mining is offered
+  // only while the expected time fits; longer prefixes go to native saltmill.
+  const tooLong =
+    prefixValid &&
+    rate !== undefined &&
+    estimateMiningSeconds(prefix.length, rate) > MINING_TIME_LIMIT_SECONDS;
   const running = job?.state === 'queued' || job?.state === 'running';
   const progress = job?.logTail
     .filter((line) => line.includes('salts tried'))
@@ -395,16 +399,16 @@ export default function Create3SaltSection({
                 : 'Measuring the mining rate…'}
             </span>
           )}
-          {longPrefix && !running && (
-            <label className="flex gap-2 items-center">
-              <input
-                type="checkbox"
-                checked={confirmed}
-                onChange={(event) => setConfirmed(event.target.checked)}
-              />
-              I understand this prefix can take hours or longer to mine in
-              Ignite.
-            </label>
+          <span className="text-muted">
+            Ignite stops mining after {MINING_TIME_LIMIT_SECONDS / 60} minutes.
+          </span>
+          {tooLong && !running && (
+            <span className="text-warn">
+              This prefix is expected to take longer than that here. Mine it
+              natively with saltmill, which uses every CPU core and the GPU on
+              macOS, then provide the salt:{' '}
+              <code className="mono-data break-all select-all">{command}</code>
+            </span>
           )}
           <div className="flex gap-2 items-center">
             {running ? (
@@ -423,7 +427,7 @@ export default function Create3SaltSection({
                   !prefixValid ||
                   signerMissing ||
                   mineChain === undefined ||
-                  (longPrefix && !confirmed)
+                  tooLong
                 }
                 onClick={() => void mine()}
               >
