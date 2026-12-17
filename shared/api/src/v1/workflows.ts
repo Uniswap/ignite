@@ -67,6 +67,7 @@ export type WorkflowCallTarget = { kind: 'address'; address: string } | { kind: 
 export type WorkflowDeployStrategy =
   | { kind: 'create' }
   | { kind: 'create2'; salt: string; saltPerChain?: Record<string, string>; acknowledgeDeployed?: Record<string, { predictedAddress: string; initcodeHash: string }> }
+  | { kind: 'create3'; salt: string; saltPerChain?: Record<string, string>; acknowledgeDeployed?: Record<string, { predictedAddress: string; initcodeHash: string }> }
   | { kind: 'plugin'; pluginId: string; params?: Record<string, unknown>; salt?: string; saltPerChain?: Record<string, string>; prepared?: Record<string, { initcodeHash: string; predictedAddress: string }>; acknowledgeDeployed?: Record<string, { predictedAddress: string; initcodeHash: string }> };
 export type WorkflowStep =
   | { id: string; kind: 'deploy'; contractId: string; args?: Record<string, unknown>; argsPerChain?: Record<string, Record<string, unknown>>; value?: string; valuePerChain?: Record<string, string>; gasOverrides?: WorkflowGasOverrides; gasOverridesPerChain?: Record<string, Partial<WorkflowGasOverrides>>; strategy?: WorkflowDeployStrategy; libraries?: Record<string, WorkflowLibraryBinding>; librariesPerChain?: Record<string, Record<string, WorkflowLibraryBinding>>; wraps?: { stepId: string; contractTypePluginId: string }; acknowledgeUninitialized?: true; acknowledgeUnverifiedBytecode?: true }
@@ -247,6 +248,7 @@ const AcknowledgementsSchema = z.record(ChainKeySchema, z.object({ predictedAddr
 const WorkflowDeployStrategySchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('create') }).strict(),
   z.object({ kind: z.literal('create2'), salt: Hex32Schema, saltPerChain: z.record(ChainKeySchema, Hex32Schema).optional(), acknowledgeDeployed: AcknowledgementsSchema.optional() }).strict(),
+  z.object({ kind: z.literal('create3'), salt: Hex32Schema, saltPerChain: z.record(ChainKeySchema, Hex32Schema).optional(), acknowledgeDeployed: AcknowledgementsSchema.optional() }).strict(),
   z.object({ kind: z.literal('plugin'), pluginId: z.string().min(1), params: z.record(z.string(), z.unknown()).optional(), salt: Hex32Schema.optional(), saltPerChain: z.record(ChainKeySchema, Hex32Schema).optional(), prepared: z.record(ChainKeySchema, z.object({ initcodeHash: Hex32Schema, predictedAddress: AddressSchema }).strict()).optional(), acknowledgeDeployed: AcknowledgementsSchema.optional() }).strict(),
 ]) satisfies z.ZodType<WorkflowDeployStrategy>;
 

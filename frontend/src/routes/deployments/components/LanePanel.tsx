@@ -210,8 +210,8 @@ export default function LanePanel({
           const kindLabel =
             planStep?.kind === 'call'
               ? 'call'
-              : strategy?.kind === 'create2'
-                ? 'create2'
+              : strategy?.kind === 'create2' || strategy?.kind === 'create3'
+                ? strategy.kind
                 : strategy?.kind === 'plugin'
                   ? (pluginLabels?.[strategy.pluginId] ?? strategy.pluginId)
                   : 'create';

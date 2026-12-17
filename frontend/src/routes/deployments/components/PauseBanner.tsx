@@ -17,6 +17,7 @@ export const ACTION_LABELS: Record<ResolveAction, string> = {
 
 const PAUSE_COPY: Partial<Record<PauseContext['reason'], string>> = {
   'create2-collision': 'A contract already exists at the predicted address.',
+  'create3-collision': 'Code already exists at the predicted CREATE3 address. A CREATE3 address does not identify the contract deployed there, so it cannot be accepted as this step. Abort the lane and start a new run with a different salt.',
   'created-code-missing': 'The transaction succeeded but no code appeared at the predicted address.',
   'pointer-unresolved': 'A referenced step has no deployed address.',
 };

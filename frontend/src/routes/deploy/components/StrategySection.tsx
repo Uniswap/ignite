@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { keccak256, stringToHex } from 'viem';
-import type { DeploymentTypeInfo } from '@ignite/api';
+import { CREATE3_SALT_MINER_PLUGIN_ID, type DeploymentTypeInfo } from '@ignite/api';
 import { ApiError } from '@ignite/api/client';
 import Select from '../../../components/Select';
 import { apiClient } from '../../../store/api/client';
@@ -15,6 +15,7 @@ import {
 import { draftToPlanFragment } from '../planFromDraft';
 import { replaceIdsForDisplay } from '../../../utils/displayText';
 import { partitionDeterministicChains } from '../pointerEligibility';
+import Create3SaltSection from './Create3SaltSection';
 
 export function apiErrorMessage(reason: unknown): string {
   return reason instanceof ApiError
@@ -42,6 +43,15 @@ export default function StrategySection({ stepId }: { stepId: string }) {
     draft,
     stepId
   );
+  const firstChain = String(draft.chains[0] ?? '');
+  const signer = (
+    (planStep?.kind === 'deploy'
+      ? (planStep.signerOverride?.perChain?.[firstChain] ??
+        planStep.signerOverride?.global)
+      : undefined) ??
+    draft.signers.perChain?.[firstChain] ??
+    draft.signers.global
+  )?.address;
   const [types, setTypes] = useState<DeploymentTypeInfo[]>([]);
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(false);
@@ -49,7 +59,14 @@ export default function StrategySection({ stepId }: { stepId: string }) {
     void apiClient
       .request('listDeploymentTypes', {})
       .then((response) => {
-        if ('data' in response) setTypes(response.data.deploymentTypes);
+        // The CREATE3 miner is a salt source for the Create3 strategy, not a
+        // CREATE2 deployment type of its own.
+        if ('data' in response)
+          setTypes(
+            response.data.deploymentTypes.filter(
+              (item) => item.pluginId !== CREATE3_SALT_MINER_PLUGIN_ID
+            )
+          );
       })
       .catch(() => undefined);
   }, []);
@@ -60,6 +77,8 @@ export default function StrategySection({ stepId }: { stepId: string }) {
       dispatch(setStrategy({ stepId, strategy: { kind: 'create' } }));
     else if (value === 'create2')
       dispatch(setStrategy({ stepId, strategy: { kind: 'create2' } }));
+    else if (value === 'create3')
+      dispatch(setStrategy({ stepId, strategy: { kind: 'create3' } }));
     else
       dispatch(
         setStrategy({
@@ -79,6 +98,7 @@ export default function StrategySection({ stepId }: { stepId: string }) {
           steps: fragment.steps,
           stepId,
           chainIds: staticChains,
+          signers: draft.signers,
         },
       });
       if (!('data' in response)) throw new Error(response.message);
@@ -111,6 +131,7 @@ export default function StrategySection({ stepId }: { stepId: string }) {
           options={[
             { value: 'create', label: 'Create' },
             { value: 'create2', label: 'Create2' },
+            { value: 'create3', label: 'Create3 (CreateX)' },
             ...types.map((item) => ({
               value: `plugin:${item.pluginId}`,
               label: item.label,
@@ -155,38 +176,29 @@ export default function StrategySection({ stepId }: { stepId: string }) {
             </div>
           </label>
           {draft.chains.length > 1 && (
-            <details className="text-xs">
-              <summary className="text-muted cursor-pointer">
-                Per-chain salt
-              </summary>
-              <div className="grid gap-3 mt-2">
-                {draft.chains.map((chainId) => (
-                  <label key={chainId} className="card-milky p-3 grid gap-1">
-                    <span className="font-medium">
-                      {chains.find((chain) => chain.chainId === chainId)
-                        ?.name ?? chainId}
-                    </span>
-                    <input
-                      className="input-glass"
-                      value={strategy.saltPerChain?.[String(chainId)] ?? ''}
-                      placeholder="Use global salt"
-                      onChange={(event) =>
-                        dispatch(
-                          setSaltPerChain({
-                            stepId,
-                            chainId,
-                            salt: (event.target.value || undefined) as
-                              `0x${string}` | undefined,
-                          })
-                        )
-                      }
-                    />
-                  </label>
-                ))}
-              </div>
-            </details>
+            <PerChainSalts
+              stepId={stepId}
+              chainIds={draft.chains}
+              saltPerChain={strategy.saltPerChain}
+            />
           )}
         </>
+      )}
+      {strategy.kind === 'create3' && draft.chains.length > 1 && (
+        <PerChainSalts
+          stepId={stepId}
+          chainIds={draft.chains}
+          saltPerChain={strategy.saltPerChain}
+        />
+      )}
+      {strategy.kind === 'create3' && (
+        <Create3SaltSection
+          stepId={stepId}
+          strategy={strategy}
+          signer={signer}
+          chainIds={draft.chains}
+          predicted={staticPrepared}
+        />
       )}
       {plugin?.params.map((field) => {
         const value =
@@ -248,7 +260,7 @@ export default function StrategySection({ stepId }: { stepId: string }) {
               ? 'Preparing…'
               : staticPrepared.length > 0
                 ? 'Re-mine'
-                : strategy.kind === 'create2'
+                : strategy.kind === 'create2' || strategy.kind === 'create3'
                   ? 'Predict addresses'
                   : 'Mine'}
           </button>
@@ -275,5 +287,49 @@ export default function StrategySection({ stepId }: { stepId: string }) {
           </p>
         ))}
     </section>
+  );
+}
+
+function PerChainSalts({
+  stepId,
+  chainIds,
+  saltPerChain,
+}: {
+  stepId: string;
+  chainIds: number[];
+  saltPerChain?: Record<string, `0x${string}`>;
+}) {
+  const dispatch = useAppDispatch();
+  const chains = useAppSelector((state) => state.chains.chains);
+  return (
+    <details className="text-xs">
+      <summary className="text-muted cursor-pointer">Per-chain salt</summary>
+      <div className="grid gap-3 mt-2">
+        {chainIds.map((chainId) => (
+          <label key={chainId} className="card-milky p-3 grid gap-1">
+            <span className="font-medium">
+              {chains.find((chain) => chain.chainId === chainId)?.name ??
+                chainId}
+            </span>
+            <input
+              className="input-glass"
+              value={saltPerChain?.[String(chainId)] ?? ''}
+              placeholder="Use global salt"
+              onChange={(event) =>
+                dispatch(
+                  setSaltPerChain({
+                    stepId,
+                    chainId,
+                    salt: (event.target.value || undefined) as
+                      | `0x${string}`
+                      | undefined,
+                  })
+                )
+              }
+            />
+          </label>
+        ))}
+      </div>
+    </details>
   );
 }

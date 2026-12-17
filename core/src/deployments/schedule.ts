@@ -1,6 +1,7 @@
 import { encodeDeployData, encodeFunctionData, getContractAddress, type Abi, type AbiParameter } from 'viem';
-import { CREATE2_PROXY_ADDRESS, type DeploymentPlan, type DeployStep, type FrozenInputs, type Hex, type Hex32 } from '@ignite/api';
+import { CREATE2_PROXY_ADDRESS, CREATEX_ADDRESS, type DeploymentPlan, type DeployStep, type FrozenInputs, type Hex, type Hex32 } from '@ignite/api';
 import { effectiveSalt, initcodeHashOf, predictCreate2Address, create2Calldata } from './create2.js';
+import { create3Calldata, predictPlanCreate3Address } from './create3.js';
 import { callAbiItem, callTargetAbi, dynamicDeterministicStepIds, effectiveValue, resolveSigner, resolveStepValues, toConstructorArgs, validateDependencies } from './resolver.js';
 import { flattenLinkReferences, linkBytecode } from './linking.js';
 import type { DeploymentTypeService } from './DeploymentTypeService.js';
@@ -36,11 +37,18 @@ export function buildRuntimeCode(step: DeployStep, input: FrozenInputs[string], 
   } catch { return undefined; }
 }
 
-export function predictPlanAddresses(plan: DeploymentPlan, frozen: FrozenInputs, chainId: number): Predictions {
+/** Address for a salted step: CREATE2 through the proxy, or CREATE3 through CreateX from the step's signer. */
+export function predictSaltedAddress(plan: DeploymentPlan, step: DeployStep, chainId: number, salt: Hex32, initcodeHash: Hex32, signers?: Map<string, Hex>): Hex {
+  if (step.strategy?.kind !== 'create3') return predictCreate2Address(salt, initcodeHash);
+  const sender = signers?.get(step.id) ?? resolveSigner(plan, step, chainId)?.address as Hex | undefined;
+  return predictPlanCreate3Address(step.id, salt, sender, chainId);
+}
+
+export function predictPlanAddresses(plan: DeploymentPlan, frozen: FrozenInputs, chainId: number, signers?: Map<string, Hex>): Predictions {
   validateDependencies(plan);
   const predicted: Predictions = {};
   const dynamic = dynamicDeterministicStepIds(plan, chainId);
-  const remaining = plan.steps.filter((step): step is DeployStep => step.kind === 'deploy' && !dynamic.has(step.id) && (step.strategy?.kind === 'create2' || step.strategy?.kind === 'plugin'));
+  const remaining = plan.steps.filter((step): step is DeployStep => step.kind === 'deploy' && !dynamic.has(step.id) && (step.strategy?.kind === 'create2' || step.strategy?.kind === 'create3' || step.strategy?.kind === 'plugin'));
   while (remaining.length) {
     let firstRealError: unknown;
     const next = remaining.find((step) => {
@@ -57,11 +65,11 @@ export function predictPlanAddresses(plan: DeploymentPlan, frozen: FrozenInputs,
     if (!next && firstRealError) throw firstRealError;
     if (!next) throw new Error('Unable to resolve create2 predictions after dependency validation');
     const strategy = next.strategy!;
-    const salt = effectiveSalt(strategy as Extract<typeof strategy, { kind: 'create2' | 'plugin' }>, chainId);
+    const salt = effectiveSalt(strategy as Extract<typeof strategy, { kind: 'create2' | 'create3' | 'plugin' }>, chainId);
     if (!salt) throw new Error(`No salt is available for ${next.id}`);
     const code = buildInitcode(next, frozen[next.contractId]!, chainId, (id) => predicted[id]!.predictedAddress, { frozen, contracts: plan.contracts });
     const hash = initcodeHashOf(code);
-    predicted[next.id] = { salt, initcodeHash: hash, predictedAddress: predictCreate2Address(salt, hash) };
+    predicted[next.id] = { salt, initcodeHash: hash, predictedAddress: predictSaltedAddress(plan, next, chainId, salt, hash, signers) };
     remaining.splice(remaining.indexOf(next), 1);
   }
   return predicted;
@@ -71,13 +79,13 @@ export function predictPlanAddresses(plan: DeploymentPlan, frozen: FrozenInputs,
 export async function buildChainPredictions(plan: DeploymentPlan, frozen: FrozenInputs, chainId: number, deps: { client?: SnapshotClient; signers?: Map<string, Hex>; deploymentTypes?: Pick<DeploymentTypeService, 'prepare'>; blockNumber?: bigint }): Promise<ChainPredictions> {
   validateDependencies(plan);
   const dynamic = dynamicDeterministicStepIds(plan, chainId);
-  const predictions = predictPlanAddresses(plan, frozen, chainId);
-  const entries: Record<string, ProvisionalPrediction> = { ...predictions };
   const signers = new Map<string, Hex>();
   for (const step of plan.steps) {
     const signer = deps.signers?.get(step.id) ?? resolveSigner(plan, step, chainId)?.address as Hex | undefined;
     if (signer) signers.set(step.id, signer);
   }
+  const predictions = predictPlanAddresses(plan, frozen, chainId, signers);
+  const entries: Record<string, ProvisionalPrediction> = { ...predictions };
   const baseNonces = new Map<Hex, number>();
   let nonceError: string | undefined;
   const addresses = [...new Set([...signers.values()].map((address) => address.toLowerCase() as Hex))];
@@ -111,9 +119,9 @@ export async function buildChainPredictions(plan: DeploymentPlan, frozen: Frozen
       }, { frozen, contracts: plan.contracts });
       const hash = initcodeHashOf(initcode);
       const strategy = step.strategy!;
-      if (strategy.kind === 'create2') {
+      if (strategy.kind === 'create2' || strategy.kind === 'create3') {
         const salt = effectiveSalt(strategy, chainId); if (!salt) throw new Error(`No salt is available for ${step.id}`);
-        entries[step.id] = { salt, initcodeHash: hash, predictedAddress: predictCreate2Address(salt, hash), provisional: true };
+        entries[step.id] = { salt, initcodeHash: hash, predictedAddress: predictSaltedAddress(plan, step, chainId, salt, hash, signers), provisional: true };
         continue;
       }
       if (!deps.deploymentTypes) throw new Error('deployment-type preparation is unavailable');
@@ -141,6 +149,9 @@ export async function buildChainPredictions(plan: DeploymentPlan, frozen: Frozen
 }
 
 export function ackIsFresh(strategy: Exclude<NonNullable<DeployStep['strategy']>, { kind: 'create' }>, chainId: number, current: { predictedAddress: Hex; initcodeHash: Hex32 }): boolean {
+  // A CREATE3 address does not commit to the initcode, so code already there
+  // proves nothing about what was deployed: it is never accepted as ours.
+  if (strategy.kind === 'create3') return false;
   const ack = strategy.acknowledgeDeployed?.[String(chainId)];
   return Boolean(ack && ack.predictedAddress.toLowerCase() === current.predictedAddress.toLowerCase() && ack.initcodeHash.toLowerCase() === current.initcodeHash.toLowerCase());
 }
@@ -165,7 +176,7 @@ export function computeCreateAddresses(plan: DeploymentPlan, _frozen: FrozenInpu
 }
 
 export function buildSchedule(plan: DeploymentPlan, frozen: FrozenInputs, chainId: number, opts: { signers: Map<string, Hex>; createAddresses?: Map<string, Hex>; confirmedExisting?: Set<string>; predictions?: Predictions }): ScheduleEntry[] {
-  const predictions = opts.predictions ?? predictPlanAddresses(plan, frozen, chainId);
+  const predictions = opts.predictions ?? predictPlanAddresses(plan, frozen, chainId, opts.signers);
   const creates = opts.createAddresses ?? new Map<string, Hex>();
   const addresses = (id: string) => predictions[id]?.predictedAddress ?? creates.get(id) ?? (() => { throw new Error(`No resolved address for ${id}`); })();
   return plan.steps.map((step) => {
@@ -189,6 +200,8 @@ export function buildSchedule(plan: DeploymentPlan, frozen: FrozenInputs, chainI
     if (strategy.kind !== 'create' && existing) return { stepId: step.id, kind: 'existing', address: predictions[step.id]!.predictedAddress, predictedAddress: predictions[step.id]!.predictedAddress };
     return strategy.kind === 'create'
       ? { stepId: step.id, kind: 'tx', from, to: null, data, value: effectiveValue(step, chainId), address: creates.get(step.id) }
-      : { stepId: step.id, kind: 'tx', from, to: CREATE2_PROXY_ADDRESS, data: create2Calldata(predictions[step.id]!.salt, data), value: effectiveValue(step, chainId), predictedAddress: predictions[step.id]!.predictedAddress };
+      : strategy.kind === 'create3'
+        ? { stepId: step.id, kind: 'tx', from, to: CREATEX_ADDRESS, data: create3Calldata(predictions[step.id]!.salt, data), value: effectiveValue(step, chainId), predictedAddress: predictions[step.id]!.predictedAddress }
+        : { stepId: step.id, kind: 'tx', from, to: CREATE2_PROXY_ADDRESS, data: create2Calldata(predictions[step.id]!.salt, data), value: effectiveValue(step, chainId), predictedAddress: predictions[step.id]!.predictedAddress };
   });
 }

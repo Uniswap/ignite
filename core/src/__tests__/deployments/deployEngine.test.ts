@@ -13,7 +13,7 @@ import type {
   RunEvent,
   RunRecord,
 } from '@ignite/api';
-import { allowedActions, CREATE2_PROXY_ADDRESS } from '@ignite/api';
+import { allowedActions, CREATE2_PROXY_ADDRESS, CREATEX_ADDRESS } from '@ignite/api';
 import {
   DeployEngine,
   type DeployEngineDeps,
@@ -21,6 +21,7 @@ import {
 import { RunStore } from '../../deployments/RunStore.js';
 import { ErrorCodes, IgniteError } from '../../types/errors.js';
 import { initcodeHashOf, predictCreate2Address } from '../../deployments/create2.js';
+import { create3Calldata, predictCreate3Address } from '../../deployments/create3.js';
 import { buildInitcode } from '../../deployments/schedule.js';
 
 const ADDRESS = '0x0000000000000000000000000000000000000001' as const;
@@ -462,6 +463,74 @@ describe('DeployEngine', () => {
     current = (await harness.engine.get('p1', run.id))!;
     const strategy = (current.plan.steps[0] as DeployStep).strategy;
     expect(strategy && strategy.kind !== 'create' ? strategy.acknowledgeDeployed?.['1'] : undefined).toEqual({ predictedAddress, initcodeHash });
+  });
+
+  it('submits a create3 step to CreateX from the signer the address was predicted for', async () => {
+    const salt = `${ADDRESS.toLowerCase()}00${'00'.repeat(10)}07` as `0x${string}`;
+    const plan = makePlan({ chains: [1], steps: [{ id: 'step-1', kind: 'deploy', contractId: 'c1', strategy: { kind: 'create3', salt } }] });
+    const predictedAddress = predictCreate3Address(salt, ADDRESS, 1);
+    let deployed = false;
+    const harness = makeEngine({
+      validate: async () => ({ ...validated(plan), predicted: { '1': { 'step-1': { salt, initcodeHash: initcodeHashOf('0x6000'), predictedAddress } } } }),
+      getCode: async () => (deployed ? '0x01' : '0x'),
+    });
+    const run = await launchDefault(harness, plan);
+    await eventually(() => { if (harness.executed.length) deployed = true; return harness.executed.length > 0; }, 'create3 submitted');
+    expect(harness.executed[0]).toMatchObject({ to: CREATEX_ADDRESS, data: create3Calldata(salt, '0x6000') });
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].steps[0].status === 'confirmed', 'create3 confirmed');
+  });
+
+  it('pauses a create3 step whose committed address belongs to another signer', async () => {
+    const other = '0x00000000000000000000000000000000000000aa' as const;
+    const salt = `${other}00${'00'.repeat(10)}09` as `0x${string}`;
+    const plan = makePlan({ chains: [1], steps: [{ id: 'step-1', kind: 'deploy', contractId: 'c1', strategy: { kind: 'create3', salt } }] });
+    // Committed at review for a signer whose address heads the salt; the
+    // plan's signer is ADDRESS, so CreateX would treat the salt as unprotected.
+    const predictedAddress = predictCreate3Address(salt, other, 1);
+    const harness = makeEngine({
+      validate: async () => ({ ...validated(plan), predicted: { '1': { 'step-1': { salt, initcodeHash: initcodeHashOf('0x6000'), predictedAddress } } } }),
+      getCode: async () => '0x',
+    });
+    const run = await launchDefault(harness, plan);
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'signer-mismatch', 'create3 mismatch paused');
+    expect(harness.executed).toHaveLength(0);
+  });
+
+  it('pauses a create3 step whose committed address does not match this signer and chain', async () => {
+    const salt = `0x${'00'.repeat(20)}01${'00'.repeat(10)}0a` as `0x${string}`;
+    const plan = makePlan({ chains: [1], steps: [{ id: 'step-1', kind: 'deploy', contractId: 'c1', strategy: { kind: 'create3', salt } }] });
+    const harness = makeEngine({
+      validate: async () => ({ ...validated(plan), predicted: { '1': { 'step-1': { salt, initcodeHash: initcodeHashOf('0x6000'), predictedAddress: predictCreate3Address(salt, ADDRESS, 2) } } } }),
+      getCode: async () => '0x',
+    });
+    const run = await launchDefault(harness, plan);
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'signer-mismatch', 'create3 commitment mismatch paused');
+    expect(harness.executed).toHaveLength(0);
+  });
+
+  it('pauses a dynamic create3 step whose salt is bound to another signer', async () => {
+    const salt = `0x${'00'.repeat(19)}aa00${'00'.repeat(10)}0b` as `0x${string}`;
+    const plan = dynamicPlan({ kind: 'create3', salt });
+    const harness = makeEngine({ validate: async () => dynamicValidation(plan), getCode: async () => '0x' });
+    const run = await launchDefault(harness, plan);
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'signer-mismatch', 'dynamic create3 mismatch paused');
+    expect(harness.executed).toHaveLength(1);
+  });
+
+  it('never accepts existing code at a create3 address', async () => {
+    const salt = `${ADDRESS.toLowerCase()}00${'00'.repeat(10)}08` as `0x${string}`;
+    const initcodeHash = initcodeHashOf('0x6000'); const predictedAddress = predictCreate3Address(salt, ADDRESS, 1);
+    const plan = makePlan({ chains: [1], steps: [{ id: 'step-1', kind: 'deploy', contractId: 'c1', strategy: { kind: 'create3', salt, acknowledgeDeployed: { '1': { predictedAddress, initcodeHash } } } }] });
+    const harness = makeEngine({
+      validate: async () => ({ ...validated(plan), predicted: { '1': { 'step-1': { salt, initcodeHash, predictedAddress } } } }),
+      getCode: async () => '0x01',
+    });
+    const run = await launchDefault(harness, plan);
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'create3-collision', 'create3 collision paused despite ack');
+    const current = (await harness.engine.get('p1', run.id))!;
+    await expect(harness.engine.resolveLane('p1', run.id, 1, { action: 'accept-deployed', attemptId: current.lanes['1'].pause!.attemptId, commandId: crypto.randomUUID() })).rejects.toThrow();
+    expect(allowedActions({ reason: 'create3-collision', capability: 'sign-and-send', submitted: false, hasIntent: false })).not.toContain('accept-deployed');
+    expect(harness.executed).toHaveLength(0);
   });
 
   it('skips an acknowledged dynamic collision idempotently', async () => {
