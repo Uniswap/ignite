@@ -508,6 +508,15 @@ describe('DeployEngine', () => {
     expect(harness.executed).toHaveLength(0);
   });
 
+  it('pauses a dynamic create3 step whose salt is bound to another signer', async () => {
+    const salt = `0x${'00'.repeat(19)}aa00${'00'.repeat(10)}0b` as `0x${string}`;
+    const plan = dynamicPlan({ kind: 'create3', salt });
+    const harness = makeEngine({ validate: async () => dynamicValidation(plan), getCode: async () => '0x' });
+    const run = await launchDefault(harness, plan);
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'signer-mismatch', 'dynamic create3 mismatch paused');
+    expect(harness.executed).toHaveLength(1);
+  });
+
   it('never accepts existing code at a create3 address', async () => {
     const salt = `${ADDRESS.toLowerCase()}00${'00'.repeat(10)}08` as `0x${string}`;
     const initcodeHash = initcodeHashOf('0x6000'); const predictedAddress = predictCreate3Address(salt, ADDRESS, 1);
