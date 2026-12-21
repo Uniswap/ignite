@@ -87,6 +87,8 @@ export function contractTypeStaticItems(plan: DeploymentPlan, frozen: FrozenInpu
     }
     if (isEncodedCallValue(value) && (wrapper.strategy?.kind === 'create2' || wrapper.strategy?.kind === 'plugin'))
       out.push(note('DETERMINISTIC_INITIALIZER_SENDER', 'During the constructor-time initializer delegatecall, msg.sender is the CREATE2 factory 0x4e59b44847b379578588920cA78FbF26c0B4956C, not the signer.'));
+    if (isEncodedCallValue(value) && wrapper.strategy?.kind === 'create3')
+      out.push(note('DETERMINISTIC_INITIALIZER_SENDER', 'During the constructor-time initializer delegatecall, msg.sender is the per-salt CREATE3 proxy CreateX deploys, not the signer.'));
     if (effectiveValue(wrapper, chainId) !== 0n) {
       if (!initializer || !isEncodedCallValue(value)) out.push(failure('CONTRACT_TYPE_VALUE_NOT_PAYABLE', 'A nonzero wrapper value requires a nonempty payable initializer.'));
       else {

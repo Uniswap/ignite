@@ -11,7 +11,7 @@ import type {
   WorkflowDocument,
   WorkflowRunBinding,
 } from '@ignite/api';
-import { allowedActions, CREATE2_PROXY_ADDRESS } from '@ignite/api';
+import { allowedActions, CREATE2_PROXY_ADDRESS, CREATEX_ADDRESS } from '@ignite/api';
 import { RpcProviderService } from '../chains/RpcProviderService.js';
 import { RpcStore } from '../chains/RpcStore.js';
 import { ChainRegistry } from '../chains/ChainRegistry.js';
@@ -40,7 +40,8 @@ import {
 } from './resolver.js';
 import { ackIsFresh, buildInitcode, buildRuntimeCode, predictPlanAddresses } from './schedule.js';
 import { create2Calldata, effectiveSalt, initcodeHashOf, predictCreate2Address } from './create2.js';
-import { decomposeCreationCalldata } from './create2.js';
+import { create3Calldata, predictPlanCreate3Address } from './create3.js';
+import { creationLayout, decomposeCreationCalldata } from './create2.js';
 import { linkBytecode } from './linking.js';
 import { RunStore } from './RunStore.js';
 import { runStatus } from './runStatus.js';
@@ -65,6 +66,13 @@ type Receipt = Omit<ExecuteResult, 'txHash'>;
 type WrapperCapture = { captured: Record<string, Hex>; note?: string };
 const RECEIPT_RECHECK_ATTEMPTS = 60;
 const RECEIPT_RECHECK_INTERVAL_MS = 500;
+// A receipt does not prove the executing node can see the resulting state:
+// load-balanced endpoints answer consecutive calls from providers at
+// different heads, and some chains serve receipts from preconfirmations
+// before the block seals. Deterministic deploys probe for the created code
+// over this budget before concluding the deployment produced none.
+const CREATED_CODE_PROBE_ATTEMPTS = 20;
+const CREATED_CODE_PROBE_INTERVAL_MS = 500;
 
 export interface DeployEngineDeps {
   runStore: Pick<
@@ -114,6 +122,7 @@ export interface DeployEngineDeps {
   deploymentHooks: Pick<DeploymentHookService, 'dispatch' | 'reconcileStartup'>;
   deploymentTypes: Pick<DeploymentTypeService, 'prepare' | 'validate' | 'list'>;
   now: () => number;
+  createdCodeProbe: { attempts: number; intervalMs: number };
 }
 
 interface ActiveLane {
@@ -205,6 +214,10 @@ export class DeployEngine {
       deploymentHooks: deps?.deploymentHooks ?? DeploymentHookService.getInstance(),
       deploymentTypes: deps?.deploymentTypes ?? DeploymentTypeService.getInstance(),
       now: deps?.now ?? Date.now,
+      createdCodeProbe: deps?.createdCodeProbe ?? {
+        attempts: CREATED_CODE_PROBE_ATTEMPTS,
+        intervalMs: CREATED_CODE_PROBE_INTERVAL_MS,
+      },
     };
   }
 
@@ -389,6 +402,8 @@ export class DeployEngine {
         const predicted = lane.steps[lane.pause.stepIndex].predictedAddress;
         if (pausedStep?.kind !== 'deploy' || !predicted)
           throw new IgniteError('Only a deterministic deployment can be accepted', ErrorCodes.ILLEGAL_RESOLVE);
+        if (pausedStep.strategy?.kind === 'create3')
+          throw new IgniteError('Code at a CREATE3 address cannot be confirmed as this deployment; use a different salt', ErrorCodes.ILLEGAL_RESOLVE);
         const code = await this.deps.getCode((await this.rpcFor(run, chainId)).url, predicted);
         if (!code || code === '0x') {
           await this.mutate(profileId, runId, (current) => {
@@ -957,7 +972,8 @@ export class DeployEngine {
           chainId,
           txHash,
           receipt,
-          attemptId
+          attemptId,
+          signal
         );
         return true;
       }
@@ -974,6 +990,27 @@ export class DeployEngine {
         new Error('Transaction receipt is still pending'),
         attemptId
       );
+    }
+    return false;
+  }
+
+  // One eth_getCode taken right after a receipt proves nothing: the read can
+  // land on a provider behind the one that served the receipt, and preconf
+  // chains hand out receipts before the containing block seals. Poll for the
+  // code before letting the caller conclude created-code-missing. Callers
+  // without a signal (resume/reconcile commands) accept the full budget.
+  private async waitForDeterministicCode(
+    url: string,
+    address: Hex,
+    signal?: AbortSignal
+  ): Promise<boolean> {
+    const { attempts, intervalMs } = this.deps.createdCodeProbe;
+    const delaySignal = signal ?? new AbortController().signal;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      if (signal?.aborted) return false;
+      const code = await this.deps.getCode(url, address);
+      if (code && code !== '0x') return true;
+      await abortableDelay(intervalMs, delaySignal);
     }
     return false;
   }
@@ -1130,10 +1167,16 @@ export class DeployEngine {
               predictedAddress = prepared.predictedAddress; salt = prepared.salt; jit = { predictedAddress, salt, notes: prepared.notes };
             } else {
               salt = effectiveSalt(strategy, chainId);
-              if (!salt) throw new Error(`Create2 step ${step.id} has no salt`);
-              predictedAddress = predictCreate2Address(salt, initcodeHashOf(initcode)); jit = { predictedAddress, salt, notes: [] };
+              if (!salt) throw new Error(`${strategy.kind === 'create3' ? 'Create3' : 'Create2'} step ${step.id} has no salt`);
+              predictedAddress = strategy.kind === 'create3'
+                ? predictPlanCreate3Address(step.id, salt as `0x${string}`, signer.address as Hex, chainId)
+                : predictCreate2Address(salt, initcodeHashOf(initcode));
+              jit = { predictedAddress, salt, notes: [] };
             }
-          } catch (error) { throw coded('estimation', error instanceof Error ? error.message : String(error)); }
+          } catch (error) {
+            if ((error as { code?: string }).code === 'CREATE3_SALT_SENDER_MISMATCH') throw coded('signer-mismatch', (error as Error).message);
+            throw coded('estimation', error instanceof Error ? error.message : String(error));
+          }
         }
         if (!predictedAddress) throw coded('pointer-unresolved', `Create2 step ${step.id} has no predicted address`);
         if (!dynamic) {
@@ -1168,11 +1211,24 @@ export class DeployEngine {
               }, chainId);
               return;
             }
-            throw coded('create2-collision', `Code already exists at predicted address ${predictedAddress}`);
+            throw coded(strategy.kind === 'create3' ? 'create3-collision' : 'create2-collision', `Code already exists at predicted address ${predictedAddress}`);
           }
         }
-        to = CREATE2_PROXY_ADDRESS;
-        data = create2Calldata((jit?.salt ?? strategy.saltPerChain?.[String(chainId)] ?? strategy.salt)!, initcode);
+        const deploySalt = (jit?.salt ?? strategy.saltPerChain?.[String(chainId)] ?? strategy.salt)!;
+        if (strategy.kind === 'create3') {
+          // The guarded salt depends on msg.sender, so the address committed at
+          // review only holds if this signer sends the transaction.
+          let signerAddress: Hex;
+          try { signerAddress = predictPlanCreate3Address(step.id, deploySalt, signer.address as Hex, chainId); }
+          catch (error) { throw coded('signer-mismatch', error instanceof Error ? error.message : String(error)); }
+          if (signerAddress.toLowerCase() !== predictedAddress.toLowerCase())
+            throw coded('signer-mismatch', `Create3 step ${step.id} predicts ${predictedAddress} for a different signer`);
+          to = CREATEX_ADDRESS;
+          data = create3Calldata(deploySalt, initcode);
+        } else {
+          to = CREATE2_PROXY_ADDRESS;
+          data = create2Calldata(deploySalt, initcode);
+        }
       }
     }
     const gas = mergeGas(step, chainId);
@@ -1235,7 +1291,7 @@ export class DeployEngine {
           }, chainId);
           return;
         }
-        throw coded('create2-collision', `Code already exists at predicted address ${jit.predictedAddress}`);
+        throw coded(step.kind === 'deploy' && step.strategy?.kind === 'create3' ? 'create3-collision' : 'create2-collision', `Code already exists at predicted address ${jit.predictedAddress}`);
       }
     }
     const chain = await this.deps.chainMetadata(chainId);
@@ -1305,7 +1361,8 @@ export class DeployEngine {
       chainId,
       result.txHash,
       result,
-      attemptId
+      attemptId,
+      signal
     );
   }
 
@@ -1315,21 +1372,25 @@ export class DeployEngine {
     chainId: number,
     hash: Hex,
     receipt: Receipt,
-    attemptId?: string
+    attemptId?: string,
+    signal?: AbortSignal
   ): Promise<void> {
     const before = await this.requireRun(profileId, runId);
     const beforeLane = before.lanes[String(chainId)];
     const planStep = before.plan.steps[beforeLane.currentStepIndex];
     const laneStep = beforeLane.steps[beforeLane.currentStepIndex];
-    // The CREATE2 proxy does not put the created address in the receipt.
-    // Confirm the predicted runtime code before advancing the lane.
+    // The CREATE2 proxy does not put the created address in the receipt, so
+    // the predicted runtime code is the only confirmation signal. Probe for
+    // it rather than trusting one read (see waitForDeterministicCode).
     const deterministic = planStep?.kind === 'deploy' && planStep.strategy?.kind !== undefined && planStep.strategy.kind !== 'create';
-    const deterministicCode = !deterministic || !laneStep.predictedAddress
-      ? undefined
-      : await this.deps.getCode((await this.rpcFor(before, chainId)).url, laneStep.predictedAddress);
     const deterministicCodePresent = !deterministic || !laneStep.predictedAddress
       ? true
-      : Boolean(deterministicCode && deterministicCode !== '0x');
+      : receipt.status === 'success' &&
+        (await this.waitForDeterministicCode((await this.rpcFor(before, chainId)).url, laneStep.predictedAddress, signal));
+    // A probe cut short by lane teardown answered nothing; a verdict written
+    // now would fabricate created-code-missing. The broadcast phase already
+    // persisted txHash/rawTx, so startup recovery re-derives the receipt.
+    if (signal?.aborted && receipt.status === 'success' && !deterministicCodePresent) return;
     let capture: WrapperCapture | undefined;
     let captureError: unknown;
     const confirmedAddress = deterministic ? laneStep.predictedAddress : receipt.contractAddress ?? undefined;
@@ -1456,7 +1517,7 @@ export class DeployEngine {
     const linkedCreationCode = input.creationCodeLinkReferences
       ? linkBytecode(input.creationBytecode, input.creationCodeLinkReferences, attempt.expected.libraries ?? {})
       : input.creationBytecode as Hex;
-    const strategy = planStep.strategy?.kind === 'create' || !planStep.strategy ? 'create' : 'create2';
+    const strategy = creationLayout(planStep.strategy);
     const decomposition = decomposeCreationCalldata(data, linkedCreationCode, strategy);
     if (!decomposition) {
       getLogger().warn(`verification enqueue skipped for ${hash}: creation calldata does not match frozen linked bytecode`);

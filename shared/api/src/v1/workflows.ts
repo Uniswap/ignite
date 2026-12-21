@@ -68,6 +68,7 @@ export type WorkflowCallTarget = { kind: 'address'; address: string } | { kind: 
 export type WorkflowDeployStrategy =
   | { kind: 'create' }
   | { kind: 'create2'; salt: string; saltPerChain?: Record<string, string>; acknowledgeDeployed?: Record<string, { predictedAddress: string; initcodeHash: string }> }
+  | { kind: 'create3'; salt: string; saltPerChain?: Record<string, string>; acknowledgeDeployed?: Record<string, { predictedAddress: string; initcodeHash: string }> }
   | { kind: 'plugin'; pluginId: string; params?: Record<string, unknown>; salt?: string; saltPerChain?: Record<string, string>; prepared?: Record<string, { initcodeHash: string; predictedAddress: string }>; acknowledgeDeployed?: Record<string, { predictedAddress: string; initcodeHash: string }> };
 export type WorkflowStep =
   | { id: string; kind: 'deploy'; contractId: string; args?: Record<string, unknown>; argsPerChain?: Record<string, Record<string, unknown>>; value?: string; valuePerChain?: Record<string, string>; gasOverrides?: WorkflowGasOverrides; gasOverridesPerChain?: Record<string, Partial<WorkflowGasOverrides>>; strategy?: WorkflowDeployStrategy; libraries?: Record<string, WorkflowLibraryBinding>; librariesPerChain?: Record<string, Record<string, WorkflowLibraryBinding>>; wraps?: { stepId: string; contractTypePluginId: string }; acknowledgeUninitialized?: true; acknowledgeUnverifiedBytecode?: true }
@@ -94,6 +95,10 @@ export interface WorkflowSummary {
   stepCount?: number;
   hooks?: string[];
 }
+
+export type WorkflowPromotionTarget =
+  | { kind: 'repo'; repoPathOrUrl: string; name: string }
+  | { kind: 'local'; name: string };
 
 export type WorkflowSourceReadiness = { id: string; status: 'ready' | 'cloning' | 'compiling' } | { id: string; status: 'failed'; reason: string; code?: 'ARTIFACT_NOT_FOUND' | 'FRAMEWORK_MISSING' | 'LIFECYCLE_FAILED'; artifactPath?: string };
 export type WorkflowPluginReadiness =
@@ -133,9 +138,12 @@ export interface WorkflowPromotionSourcePreview { sourceId: string; origin: stri
 export interface WorkflowPromotionBookUsePreview { stepId: string; argPath: string; chains: Record<string, { behavior: 'pointer'; address: Hex } | { behavior: 'kept-literal'; address: Hex }> }
 export interface WorkflowPromotionBookPreview { name: string; entry: AddressBookEntry; resolutions: Record<string, Hex>; source: 'local' | 'repo'; bookHash: string; targetEntry?: AddressBookEntry; conflict: boolean; promotedUses?: WorkflowPromotionBookUsePreview[] }
 export type WorkflowPromotionBookChoice = { action: 'keep-repo' } | { action: 'copy-under-new-name'; name: string };
+// The workflow a plan-based promotion was drafted from. Book pointers in the
+// plan resolve against that workflow's book, not the profile-local one.
+export interface WorkflowPromotionBinding { repoPathOrUrl: string; local?: true }
 export type WorkflowPromoteRequest =
-  | { mode: 'preview'; target: { repoPathOrUrl: string; name: string }; plan?: DeploymentPlan; runId?: string }
-  | { mode: 'apply'; previewId: string; target: { repoPathOrUrl: string; name: string }; plan?: DeploymentPlan; runId?: string; tagChoiceBySourceId?: Record<string, string>; bookChoices?: Record<string, WorkflowPromotionBookChoice>; overwrite?: boolean; hooks: string[]; adoptRunIds?: string[] };
+  | { mode: 'preview'; target: WorkflowPromotionTarget; plan?: DeploymentPlan; runId?: string; source?: { kind: 'local'; name: string }; workflow?: WorkflowPromotionBinding }
+  | { mode: 'apply'; previewId: string; target: WorkflowPromotionTarget; plan?: DeploymentPlan; runId?: string; source?: { kind: 'local'; name: string }; workflow?: WorkflowPromotionBinding; tagChoiceBySourceId?: Record<string, string>; bookChoices?: Record<string, WorkflowPromotionBookChoice>; overwrite?: boolean; hooks: string[]; adoptRunIds?: string[] };
 export type WorkflowPromoteData =
   | { mode: 'preview'; previewId: string; sources: WorkflowPromotionSourcePreview[]; referencedEntries: WorkflowPromotionBookPreview[]; nameCollision: boolean }
   | { mode: 'apply'; workflow: WorkflowSummary; docHash: string; warnings?: string[] };
@@ -247,6 +255,7 @@ const AcknowledgementsSchema = z.record(ChainKeySchema, z.object({ predictedAddr
 const WorkflowDeployStrategySchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('create') }).strict(),
   z.object({ kind: z.literal('create2'), salt: Hex32Schema, saltPerChain: z.record(ChainKeySchema, Hex32Schema).optional(), acknowledgeDeployed: AcknowledgementsSchema.optional() }).strict(),
+  z.object({ kind: z.literal('create3'), salt: Hex32Schema, saltPerChain: z.record(ChainKeySchema, Hex32Schema).optional(), acknowledgeDeployed: AcknowledgementsSchema.optional() }).strict(),
   z.object({ kind: z.literal('plugin'), pluginId: z.string().min(1), params: z.record(z.string(), z.unknown()).optional(), salt: Hex32Schema.optional(), saltPerChain: z.record(ChainKeySchema, Hex32Schema).optional(), prepared: z.record(ChainKeySchema, z.object({ initcodeHash: Hex32Schema, predictedAddress: AddressSchema }).strict()).optional(), acknowledgeDeployed: AcknowledgementsSchema.optional() }).strict(),
 ]) satisfies z.ZodType<WorkflowDeployStrategy>;
 
@@ -340,11 +349,14 @@ const WorkflowPutBodySchema = z.object({ document: z.unknown(), baseDocHash: z.s
 const WorkflowInstallBodySchema = z.object({ repoPathOrUrl: z.string().min(1), name: z.string().regex(WorkflowNamePattern), expectedDocHash: z.string().regex(SHA256_HEX) }).strict();
 const WorkflowApproveOriginsBodySchema = z.object({ origins: z.array(z.string().min(1)).min(1).max(64) }).strict();
 const WorkflowApproveOriginsResponseSchema = createApiResponseSchema<{ origins: string[] }>('WorkflowApproveOriginsResponseSchema')(z.object({ origins: z.array(z.string()) }).strict());
-const PromotionTargetSchema = z.object({ repoPathOrUrl: z.string().min(1), name: z.string().regex(WorkflowNamePattern) }).strict();
+const PromotionTargetSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('repo'), repoPathOrUrl: z.string().min(1), name: z.string().regex(WorkflowNamePattern) }).strict(),
+  z.object({ kind: z.literal('local'), name: z.string().regex(WorkflowNamePattern) }).strict(),
+]) satisfies z.ZodType<WorkflowPromotionTarget>;
 const RunIdSchema = z.string().regex(RUN_ID_PATTERN);
-const PromotionSelectionShape = { target: PromotionTargetSchema, plan: DeploymentPlanSchema.optional(), runId: RunIdSchema.optional() };
-const exactlyOnePromotionInput = (value: { plan?: unknown; runId?: string }, ctx: z.RefinementCtx) => {
-  if ((value.plan === undefined) === (value.runId === undefined)) ctx.addIssue({ code: 'custom', message: 'exactly one of plan or runId is required' });
+const PromotionSelectionShape = { target: PromotionTargetSchema, plan: DeploymentPlanSchema.optional(), runId: RunIdSchema.optional(), source: z.object({ kind: z.literal('local'), name: z.string().regex(WorkflowNamePattern) }).strict().optional(), workflow: z.object({ repoPathOrUrl: z.string().min(1), local: z.literal(true).optional() }).strict().optional() };
+const exactlyOnePromotionInput = (value: { plan?: unknown; runId?: string; source?: unknown }, ctx: z.RefinementCtx) => {
+  if ([value.plan, value.runId, value.source].filter((input) => input !== undefined).length !== 1) ctx.addIssue({ code: 'custom', message: 'exactly one of plan, runId, or source is required' });
 };
 const PromotionPreviewRequestSchema = z.object({ mode: z.literal('preview'), ...PromotionSelectionShape }).strict().superRefine(exactlyOnePromotionInput);
 const PromotionApplyRequestSchema = z.object({
@@ -416,6 +428,9 @@ export const workflowRoutes = {
   getWorkflowsStatus: { method: 'GET' as const, path: `${V1_BASE_PATH}/repos/workflows/status`, schema: { tags: ['repos'], querystring: WorkflowPathQuerySchema, response: { 200: WorkflowStatusResponseSchema } } },
   getWorkflow: { method: 'GET' as const, path: `${V1_BASE_PATH}/repos/workflows/:name`, schema: { tags: ['repos'], params: WorkflowNameParamsSchema, querystring: WorkflowPathQuerySchema, response: { 200: WorkflowGetResponseSchema } } },
   putWorkflow: { method: 'PUT' as const, path: `${V1_BASE_PATH}/repos/workflows/:name`, schema: { tags: ['repos'], params: WorkflowNameParamsSchema, querystring: WorkflowPathQuerySchema, body: WorkflowPutBodySchema, response: { 200: WorkflowPutResponseSchema } } },
+  listLocalWorkflows: { method: 'GET' as const, path: `${V1_BASE_PATH}/workflows/local`, schema: { tags: ['workflows'], response: { 200: WorkflowListResponseSchema } } },
+  getLocalWorkflow: { method: 'GET' as const, path: `${V1_BASE_PATH}/workflows/local/:name`, schema: { tags: ['workflows'], params: WorkflowNameParamsSchema, response: { 200: WorkflowGetResponseSchema } } },
+  putLocalWorkflow: { method: 'PUT' as const, path: `${V1_BASE_PATH}/workflows/local/:name`, schema: { tags: ['workflows'], params: WorkflowNameParamsSchema, body: WorkflowPutBodySchema, response: { 200: WorkflowPutResponseSchema } } },
   installWorkflow: { method: 'POST' as const, path: `${V1_BASE_PATH}/workflows/install`, schema: { tags: ['workflows'], body: WorkflowInstallBodySchema, response: { 200: JobStartedResponseSchema } } },
   approveWorkflowOrigins: { method: 'POST' as const, path: `${V1_BASE_PATH}/workflows/approve-origins`, schema: { tags: ['workflows'], body: WorkflowApproveOriginsBodySchema, response: { 200: WorkflowApproveOriginsResponseSchema } } },
   promoteWorkflow: { method: 'POST' as const, path: `${V1_BASE_PATH}/workflows/promote`, schema: { tags: ['workflows'], body: WorkflowPromoteRequestSchema, response: { 200: WorkflowPromoteResponseSchema } } },

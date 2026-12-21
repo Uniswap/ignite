@@ -8,7 +8,7 @@ import { RunStore } from './RunStore.js';
 import { VerificationQueue } from '../verifications/VerificationQueue.js';
 import { getLogger } from '../utils/logger.js';
 import { RpcStore } from '../chains/RpcStore.js';
-import { decomposeCreationCalldata } from './create2.js';
+import { creationLayout, decomposeCreationCalldata } from './create2.js';
 import { linkBytecode } from './linking.js';
 import { resolveStepValues } from './resolver.js';
 
@@ -49,7 +49,7 @@ export function wireVerificationReconciliation(queue: VerificationQueue): void {
             const linked = input.creationCodeLinkReferences
               ? linkBytecode(input.creationBytecode, input.creationCodeLinkReferences, attempt.expected.libraries ?? {})
               : input.creationBytecode as Hex;
-            const strategy = !planStep.strategy || planStep.strategy.kind === 'create' ? 'create' : 'create2';
+            const strategy = creationLayout(planStep.strategy);
             const decomposition = decomposeCreationCalldata(data, linked, strategy);
             if (!decomposition) {
               getLogger().warn(`verification reconciliation skipped ${attempt.txHash}: transaction data unavailable or calldata mismatch`);

@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useState } from 'react';
-import { BookOpen, ExternalLink } from 'lucide-react';
+import { BookOpen } from 'lucide-react';
 import type { AddressBookView, BookPointer, ChainInfo } from '@ignite/api';
 import Dropdown from '../../../components/Dropdown';
 import { apiClient } from '../../../store/api/client';
 import Switch from '../../../components/Switch';
+import ExplorerLookupSuffix, {
+  type ExplorerLookupOption,
+} from '../../../components/ExplorerLookup';
 import PointerValue, { type PointerOption } from './PointerValue';
 import {
   shortSignerAddress,
   type SignerAddressOption,
 } from '../signerDisplay';
 import { addressBookPickerChoices } from '../addressBookEligibility';
-import { explorerAddressUrl } from '../../deployments/explorerLinks';
 
 export interface AbiInput {
   name?: string;
@@ -33,6 +35,7 @@ interface AbiArgFieldProps {
   contextualBookSourceKey?: string;
   allowBookLink?: boolean;
   chains?: ChainInfo[];
+  explorerOptions?: ExplorerLookupOption[];
   onChange: (value: unknown) => void;
 }
 
@@ -233,71 +236,6 @@ function AddressBookAction({
   );
 }
 
-function AddressExplorerAction({
-  value,
-  chainIds,
-  chains,
-}: {
-  value: string;
-  chainIds: number[];
-  chains: ChainInfo[];
-}) {
-  if (!/^0x[0-9a-fA-F]{40}$/.test(value)) return null;
-  const links = chainIds.flatMap((chainId) => {
-    const chain = chains.find((item) => item.chainId === chainId);
-    const href = explorerAddressUrl(chain, [], value);
-    return href
-      ? [{ chainId, label: chain?.name ?? String(chainId), href }]
-      : [];
-  });
-  if (!links.length) return null;
-  if (links.length === 1)
-    return (
-      <a
-        href={links[0].href}
-        target="_blank"
-        rel="noreferrer"
-        className="btn btn-sm btn-secondary absolute right-2 top-1/2 -translate-y-1/2"
-        aria-label={`Open ${links[0].label} explorer`}
-      >
-        <ExternalLink size={14} />
-      </a>
-    );
-  return (
-    <Dropdown
-      anchor="right"
-      menuClassName="card-milky p-2 w-56 z-50"
-      renderTrigger={({ ref, toggle, getReferenceProps }) => (
-        <button
-          ref={ref}
-          type="button"
-          className="btn btn-sm btn-secondary absolute right-2 top-1/2 -translate-y-1/2"
-          aria-label="Open address in explorer"
-          onClick={toggle}
-          {...getReferenceProps()}
-        >
-          <ExternalLink size={14} />
-        </button>
-      )}
-    >
-      {() => (
-        <div className="grid gap-1">
-          {links.map((link) => (
-            <a
-              key={link.chainId}
-              href={link.href}
-              target="_blank"
-              rel="noreferrer"
-              className="btn btn-sm btn-secondary justify-start"
-            >
-              {link.label}
-            </a>
-          ))}
-        </div>
-      )}
-    </Dropdown>
-  );
-}
 
 function validationMessage(type: string, value: string): string | undefined {
   if (!value) return undefined;
@@ -371,6 +309,7 @@ export default function AbiArgField({
   contextualBookSourceKey,
   allowBookLink = false,
   chains = [],
+  explorerOptions = [],
   onChange,
 }: AbiArgFieldProps) {
   const label = input.name || fieldKey;
@@ -412,6 +351,7 @@ export default function AbiArgField({
               contextualBookSourceKey={contextualBookSourceKey}
               allowBookLink={allowBookLink}
               chains={chains}
+              explorerOptions={explorerOptions}
               onChange={(next) => onChange({ ...tuple, [key]: next })}
             />
           );
@@ -454,16 +394,15 @@ export default function AbiArgField({
         )}
         {!ref && !book && (
           <div className="relative">
-            {/* Explorer lookup merges at right-2. Keep this base-branch offset until that branch lands. */}
             <input
-              className="input-glass pr-16"
+              className="input-glass w-full pr-16"
               value={literal}
               placeholder={inputHint(input.type)}
               aria-invalid={Boolean(invalid)}
               onChange={(event) => onChange(event.target.value)}
             />
             <AddressBookAction onPick={onChange} selectedChainIds={selectedChainIds} chainId={chainId} maskedChainIds={maskedChainIds} contextualBookSourceKey={contextualBookSourceKey} allowBookLink={allowBookLink} />
-            <AddressExplorerAction value={literal} chainIds={chainId === undefined ? selectedChainIds : [chainId]} chains={chains} />
+            <ExplorerLookupSuffix address={literal} options={explorerOptions} />
           </div>
         )}
         {book && <div className="flex items-center gap-2"><span className="chip chip-info">Book: {book.$book.name}</span><button type="button" className="btn btn-sm btn-secondary" onClick={() => onChange('')}>Clear</button></div>}

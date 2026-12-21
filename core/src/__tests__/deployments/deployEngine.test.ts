@@ -14,7 +14,7 @@ import type {
   RunEvent,
   RunRecord,
 } from '@ignite/api';
-import { allowedActions, CREATE2_PROXY_ADDRESS } from '@ignite/api';
+import { allowedActions, CREATE2_PROXY_ADDRESS, CREATEX_ADDRESS } from '@ignite/api';
 import {
   DeployEngine,
   type DeployEngineDeps,
@@ -22,6 +22,7 @@ import {
 import { RunStore } from '../../deployments/RunStore.js';
 import { ErrorCodes, IgniteError } from '../../types/errors.js';
 import { initcodeHashOf, predictCreate2Address } from '../../deployments/create2.js';
+import { create3Calldata, predictCreate3Address } from '../../deployments/create3.js';
 import { buildInitcode } from '../../deployments/schedule.js';
 
 const ADDRESS = '0x0000000000000000000000000000000000000001' as const;
@@ -201,6 +202,9 @@ describe('DeployEngine', () => {
       getTxForProvenance: async () => ({ from: ADDRESS, to: null, input: '0x6000', value: 0n }),
       getCode: async () => '0x',
       rebroadcast: async () => TX_HASH,
+      // Keep the created-code probe fast so tests never sit out the
+      // production budget; probe-specific tests override it.
+      createdCodeProbe: { attempts: 2, intervalMs: 3 },
       ...deps,
     });
     engines.push(engine);
@@ -462,6 +466,74 @@ describe('DeployEngine', () => {
     expect(strategy && strategy.kind !== 'create' ? strategy.acknowledgeDeployed?.['1'] : undefined).toEqual({ predictedAddress, initcodeHash });
   });
 
+  it('submits a create3 step to CreateX from the signer the address was predicted for', async () => {
+    const salt = `${ADDRESS.toLowerCase()}00${'00'.repeat(10)}07` as `0x${string}`;
+    const plan = makePlan({ chains: [1], steps: [{ id: 'step-1', kind: 'deploy', contractId: 'c1', strategy: { kind: 'create3', salt } }] });
+    const predictedAddress = predictCreate3Address(salt, ADDRESS, 1);
+    let deployed = false;
+    const harness = makeEngine({
+      validate: async () => ({ ...validated(plan), predicted: { '1': { 'step-1': { salt, initcodeHash: initcodeHashOf('0x6000'), predictedAddress } } } }),
+      getCode: async () => (deployed ? '0x01' : '0x'),
+    });
+    const run = await launchDefault(harness, plan);
+    await eventually(() => { if (harness.executed.length) deployed = true; return harness.executed.length > 0; }, 'create3 submitted');
+    expect(harness.executed[0]).toMatchObject({ to: CREATEX_ADDRESS, data: create3Calldata(salt, '0x6000') });
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].steps[0].status === 'confirmed', 'create3 confirmed');
+  });
+
+  it('pauses a create3 step whose committed address belongs to another signer', async () => {
+    const other = '0x00000000000000000000000000000000000000aa' as const;
+    const salt = `${other}00${'00'.repeat(10)}09` as `0x${string}`;
+    const plan = makePlan({ chains: [1], steps: [{ id: 'step-1', kind: 'deploy', contractId: 'c1', strategy: { kind: 'create3', salt } }] });
+    // Committed at review for a signer whose address heads the salt; the
+    // plan's signer is ADDRESS, so CreateX would treat the salt as unprotected.
+    const predictedAddress = predictCreate3Address(salt, other, 1);
+    const harness = makeEngine({
+      validate: async () => ({ ...validated(plan), predicted: { '1': { 'step-1': { salt, initcodeHash: initcodeHashOf('0x6000'), predictedAddress } } } }),
+      getCode: async () => '0x',
+    });
+    const run = await launchDefault(harness, plan);
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'signer-mismatch', 'create3 mismatch paused');
+    expect(harness.executed).toHaveLength(0);
+  });
+
+  it('pauses a create3 step whose committed address does not match this signer and chain', async () => {
+    const salt = `0x${'00'.repeat(20)}01${'00'.repeat(10)}0a` as `0x${string}`;
+    const plan = makePlan({ chains: [1], steps: [{ id: 'step-1', kind: 'deploy', contractId: 'c1', strategy: { kind: 'create3', salt } }] });
+    const harness = makeEngine({
+      validate: async () => ({ ...validated(plan), predicted: { '1': { 'step-1': { salt, initcodeHash: initcodeHashOf('0x6000'), predictedAddress: predictCreate3Address(salt, ADDRESS, 2) } } } }),
+      getCode: async () => '0x',
+    });
+    const run = await launchDefault(harness, plan);
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'signer-mismatch', 'create3 commitment mismatch paused');
+    expect(harness.executed).toHaveLength(0);
+  });
+
+  it('pauses a dynamic create3 step whose salt is bound to another signer', async () => {
+    const salt = `0x${'00'.repeat(19)}aa00${'00'.repeat(10)}0b` as `0x${string}`;
+    const plan = dynamicPlan({ kind: 'create3', salt });
+    const harness = makeEngine({ validate: async () => dynamicValidation(plan), getCode: async () => '0x' });
+    const run = await launchDefault(harness, plan);
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'signer-mismatch', 'dynamic create3 mismatch paused');
+    expect(harness.executed).toHaveLength(1);
+  });
+
+  it('never accepts existing code at a create3 address', async () => {
+    const salt = `${ADDRESS.toLowerCase()}00${'00'.repeat(10)}08` as `0x${string}`;
+    const initcodeHash = initcodeHashOf('0x6000'); const predictedAddress = predictCreate3Address(salt, ADDRESS, 1);
+    const plan = makePlan({ chains: [1], steps: [{ id: 'step-1', kind: 'deploy', contractId: 'c1', strategy: { kind: 'create3', salt, acknowledgeDeployed: { '1': { predictedAddress, initcodeHash } } } }] });
+    const harness = makeEngine({
+      validate: async () => ({ ...validated(plan), predicted: { '1': { 'step-1': { salt, initcodeHash, predictedAddress } } } }),
+      getCode: async () => '0x01',
+    });
+    const run = await launchDefault(harness, plan);
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'create3-collision', 'create3 collision paused despite ack');
+    const current = (await harness.engine.get('p1', run.id))!;
+    await expect(harness.engine.resolveLane('p1', run.id, 1, { action: 'accept-deployed', attemptId: current.lanes['1'].pause!.attemptId, commandId: crypto.randomUUID() })).rejects.toThrow();
+    expect(allowedActions({ reason: 'create3-collision', capability: 'sign-and-send', submitted: false, hasIntent: false })).not.toContain('accept-deployed');
+    expect(harness.executed).toHaveLength(0);
+  });
+
   it('skips an acknowledged dynamic collision idempotently', async () => {
     const salt = `0x${'51'.repeat(32)}` as const;
     const plan = dynamicPlan({ kind: 'plugin', pluginId: 'hook' });
@@ -495,6 +567,61 @@ describe('DeployEngine', () => {
     const run = await launchDefault(harness, plan);
     await eventually(async () => (await harness.engine.get('p1', run.id))?.status === 'completed', 'dynamic create2 completed');
     expect(harness.executed[1].data.slice(0, 66)).toBe(salt);
+  });
+
+  it('confirms a deterministic deploy whose code visibility lags the receipt', async () => {
+    const salt = `0x${'57'.repeat(32)}` as const;
+    const plan = dynamicPlan({ kind: 'create2', salt });
+    let reads = 0;
+    const harness = makeEngine({
+      validate: async () => dynamicValidation(plan),
+      // Read 1 is the JIT collision check; the post-receipt probe starts at
+      // read 2 and must survive one stale answer before the code appears.
+      getCode: async () => ++reads > 2 ? '0x01' : '0x',
+      createdCodeProbe: { attempts: 4, intervalMs: 5 },
+    });
+    const run = await launchDefault(harness, plan);
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.status === 'completed', 'laggy code visibility confirmed');
+    const step = (await harness.engine.get('p1', run.id))!.lanes['1'].steps[1];
+    expect(step.status).toBe('confirmed');
+    expect(step.address).toBe(step.predictedAddress);
+  });
+
+  it('pauses created-code-missing only after the probe budget is spent', async () => {
+    const salt = `0x${'58'.repeat(32)}` as const;
+    const plan = dynamicPlan({ kind: 'create2', salt });
+    let reads = 0;
+    const harness = makeEngine({
+      validate: async () => dynamicValidation(plan),
+      getCode: async () => { reads += 1; return '0x'; },
+      createdCodeProbe: { attempts: 3, intervalMs: 5 },
+    });
+    const run = await launchDefault(harness, plan);
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'created-code-missing', 'probe budget exhausted');
+    // 1 JIT collision read + the full probe budget before the verdict.
+    expect(reads).toBeGreaterThanOrEqual(4);
+    expect((await harness.engine.get('p1', run.id))!.lanes['1'].steps[1].status).toBe('failed');
+  });
+
+  it('exits verdict-free when the engine shuts down mid-probe', async () => {
+    const salt = `0x${'59'.repeat(32)}` as const;
+    const plan = dynamicPlan({ kind: 'create2', salt });
+    let reads = 0;
+    const harness = makeEngine({
+      validate: async () => dynamicValidation(plan),
+      getCode: async () => { reads += 1; return '0x'; },
+      createdCodeProbe: { attempts: 5, intervalMs: 60_000 },
+    });
+    const run = await launchDefault(harness, plan);
+    await eventually(() => reads >= 2, 'probe started');
+    await harness.engine.shutdown();
+    const parked = (await harness.store.get('p1', run.id))!;
+    // No created-code-missing verdict may be written without evidence: the
+    // attempt keeps its submitted state and startup recovery re-derives the
+    // receipt from the persisted txHash/rawTx.
+    expect(parked.lanes['1'].pause).toBeUndefined();
+    expect(parked.lanes['1'].steps[1].status).toBe('broadcasting');
+    expect(parked.lanes['1'].steps[1].attempts[0].txStatus).toBeUndefined();
   });
 
   it('recovers a real attempt when restarted after atomic JIT persistence before send', async () => {
@@ -1495,6 +1622,7 @@ describe('final-review regressions', () => {
       writeArtifact: async () => undefined, getReceipt: async () => undefined,
       getTxForProvenance: async () => ({ from: ADDRESS, to: null, input: '0x6000', value: 0n }), getCode: async () => '0x',
       getStorageAt: async () => `0x${'0'.repeat(64)}` as `0x${string}`, call: async () => '0x', rebroadcast: async () => TX_HASH,
+      createdCodeProbe: { attempts: 2, intervalMs: 3 },
       ...deps,
     });
     return { engine, store };
@@ -1696,8 +1824,9 @@ describe('final-review regressions', () => {
       deploymentTypes: { prepare: async (_id, input) => ({ salt, predictedAddress: predictCreate2Address(salt, initcodeHashOf(input.initcode)), notes: [] }), list: async () => [], validate: async () => ({ ok: true }) },
       getCode: async () => {
         codeReads += 1;
-        // JIT collision check, then confirmation check, then recheck.
-        if (path === 'created-code-missing') return codeReads >= 3 ? '0x6001' : '0x';
+        // JIT collision check, then the two-attempt confirmation probe,
+        // then recheck.
+        if (path === 'created-code-missing') return codeReads >= 4 ? '0x6001' : '0x';
         return '0x6001';
       },
       getStorageAt: async () => `0x${'0'.repeat(24)}${ADDRESS.slice(2)}` as `0x${string}`,

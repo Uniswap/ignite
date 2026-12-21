@@ -1,15 +1,18 @@
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, vi } from 'vitest';
 import {
   CREATE2_PROXY_ADDRESS,
   CREATE2_PROXY_RUNTIME_CODE,
+  CREATEX_ADDRESS,
   type DeploymentPlan,
   type FrozenInputs,
   type RepoContractSource,
 } from '@ignite/api';
-import { validatePlan } from '../../deployments/validation.js';
+import { storageSlotChanges, validatePlan } from '../../deployments/validation.js';
 import { initcodeHashOf, predictCreate2Address } from '../../deployments/create2.js';
 import { buildChainPredictions, buildInitcode, clearProvisionalPredictionCache } from '../../deployments/schedule.js';
 import { DeploymentTypeService } from '../../deployments/DeploymentTypeService.js';
+import { predictCreate3Address } from '../../deployments/create3.js';
 
 const ADDRESS = '0x0000000000000000000000000000000000000001';
 const HASH = 'b'.repeat(64);
@@ -172,6 +175,46 @@ describe('validatePlan', () => {
     new DeploymentTypeService({ getProviders: async () => [], execute: vi.fn() as never }).invalidate();
     await buildChainPredictions(candidate, hookFrozen, 1, successful);
     expect(prepared).toHaveBeenCalledTimes(2);
+  });
+
+  describe('create3 through CreateX', () => {
+    const runtime = (JSON.parse(readFileSync(new URL('./fixtures/createx-runtime.json', import.meta.url), 'utf8')) as { runtime: `0x${string}` }).runtime;
+    const createX = { [CREATEX_ADDRESS.toLowerCase()]: runtime };
+    const createXDeps = (code: Record<string, `0x${string}`>) => deps({
+      createClient: vi.fn(() => ({ estimateGas: vi.fn(async () => 100n), getBalance: vi.fn(async () => 10_000n), estimateFeesPerGas: vi.fn(async () => ({ maxFeePerGas: 10n, maxPriorityFeePerGas: 1n })), getTransactionCount: vi.fn(async () => 0), getBlockNumber: vi.fn(async () => 1), getCode: vi.fn(async ({ address }: { address: string }) => code[address.toLowerCase()] ?? '0x') })),
+      makeForkRunner: vi.fn(async () => undefined),
+    });
+    const salt = `${ADDRESS}00${'00'.repeat(10)}01` as const;
+    const c3 = (stepSalt: `0x${string}` = salt) => plan({ steps: [{ id: 'deploy-token', kind: 'deploy', contractId: 'token', args: { supply: '1' }, strategy: { kind: 'create3', salt: stepSalt } }] });
+
+    it('blocks when CreateX has no code on the chain', async () => {
+      const result = await validatePlan(c3(), { '1': 'rpc-1' }, createXDeps({}));
+      expect(result.report.chains['1'].create2).toMatchObject({ ok: false, blocking: true, code: 'CREATEX_MISSING' });
+    });
+
+    it('blocks when the code at the CreateX address is not CreateX', async () => {
+      const result = await validatePlan(c3(), { '1': 'rpc-1' }, createXDeps({ [CREATEX_ADDRESS.toLowerCase()]: '0x6000' }));
+      expect(result.report.chains['1'].create2).toMatchObject({ ok: false, code: 'CREATEX_MISMATCH' });
+    });
+
+    it('blocks a sender-bound salt that is not the step signer', async () => {
+      const other = `0x${'22'.repeat(20)}00${'00'.repeat(10)}01` as const;
+      const result = await validatePlan(c3(other), { '1': 'rpc-1' }, createXDeps(createX));
+      expect(result.report.chains['1'].create2).toMatchObject({ ok: false, code: 'CREATE3_SALT_SENDER_MISMATCH' });
+    });
+
+    it('shows the signer-derived address and blocks when code already exists there', async () => {
+      const predicted = predictCreate3Address(salt, ADDRESS, 1);
+      const ready = await validatePlan(c3(), { '1': 'rpc-1' }, createXDeps(createX));
+      expect(ready.report.chains['1'].create2).toMatchObject({ ok: true, message: 'CreateX and predicted addresses are ready', details: { predicted: { 'deploy-token': { predictedAddress: predicted } } } });
+      const taken = await validatePlan(c3(), { '1': 'rpc-1' }, createXDeps({ ...createX, [predicted.toLowerCase()]: '0x6000' }));
+      expect(taken.report.chains['1'].create2).toMatchObject({ ok: false, blocking: true, code: 'CREATE3_ADDRESS_OCCUPIED', details: { predictedAddress: predicted } });
+      // An acknowledgement cannot clear it: the address says nothing about the code there.
+      const acknowledged = c3();
+      (acknowledged.steps[0] as { strategy: { acknowledgeDeployed?: unknown } }).strategy.acknowledgeDeployed = { '1': { predictedAddress: predicted, initcodeHash: `0x${'ab'.repeat(32)}` } };
+      const stillTaken = await validatePlan(acknowledged, { '1': 'rpc-1' }, createXDeps({ ...createX, [predicted.toLowerCase()]: '0x6000' }));
+      expect(stillTaken.report.chains['1'].create2).toMatchObject({ ok: false, code: 'CREATE3_ADDRESS_OCCUPIED' });
+    });
   });
 
   it('preserves the precise static prediction failure instead of replacing it with snapshot unavailable', async () => {
@@ -690,5 +733,26 @@ describe('validatePlan', () => {
       const result = await validate(ack);
       expect(result.report.chains['1'].inputs).toMatchObject({ ok: false, blocking: true, code: 'WORKFLOW_ARTIFACT_DRIFT' });
     }
+  });
+});
+
+describe('storageSlotChanges', () => {
+  it('rebuilds the schedule and delegates the requested step to a fork fake', async () => {
+    const trace = vi.fn(async () => ({ storage: { [ADDRESS]: [] } }));
+    const runner = { run: vi.fn(), storageSlotChanges: trace };
+    const makeForkRunner = vi.fn(async () => runner);
+    const getTransactionCount = vi.fn(async () => 0);
+    await expect(storageSlotChanges(plan(), { '1': 'rpc-1' }, 1, 'deploy-token', 123, {
+      freezeContractTypes: vi.fn(async () => ({})),
+      freezeInputs: vi.fn(async () => frozen),
+      resolveRpcEndpoint: vi.fn(async () => ({ id: 'rpc-1', url: 'https://rpc.example/secret' })),
+      listAccounts: vi.fn(async () => [{ pluginId: 'key', name: 'Key', state: 'ok', accounts: [{ id: 'account', address: ADDRESS }] }]),
+      createClient: vi.fn(() => ({ estimateGas: async () => 0n, getBalance: async () => 0n, estimateFeesPerGas: async () => ({}), getTransactionCount, getCode: async () => '0x' as `0x${string}` })),
+      deploymentTypes: { prepare: vi.fn(), list: vi.fn(), validate: vi.fn() },
+      makeForkRunner,
+    })).resolves.toEqual({ storage: { [ADDRESS]: [] } });
+    expect(makeForkRunner).toHaveBeenCalledWith(expect.objectContaining({ forkBlockNumber: 123 }));
+    expect(getTransactionCount).toHaveBeenCalledWith(expect.objectContaining({ blockNumber: 123n }));
+    expect(trace).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ stepId: 'deploy-token' })]), 'deploy-token');
   });
 });

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   CallTargetSchema,
   ContractSourceSchema,
+  Create3SaltProtectionSchema,
   Hex32Schema,
   LibraryBindingSchema,
   SignerCascadeSchema,
@@ -75,6 +76,14 @@ const DraftDeployExtrasSchema = z.object({
       saltPerChain: z.record(z.string(), Hex32Schema).optional(),
     }),
     z.object({
+      kind: z.literal('create3'),
+      salt: Hex32Schema.optional(),
+      saltPerChain: z.record(z.string(), Hex32Schema).optional(),
+      saltSource: z.enum(['own', 'mine']).optional(),
+      prefix: z.string().optional(),
+      protection: Create3SaltProtectionSchema.optional(),
+    }),
+    z.object({
       kind: z.literal('plugin'),
       pluginId: z.string().min(1),
       params: z.record(z.string(), z.unknown()).optional(),
@@ -127,6 +136,7 @@ const PersistedDraftSchema = z.object({
     .object({
       repoPathOrUrl: z.string(),
       name: z.string(),
+      local: z.literal(true).optional(),
       baseDocHash: z.string(),
       docHash: z.string(),
     })

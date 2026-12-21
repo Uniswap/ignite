@@ -7,12 +7,13 @@ import type {
   WorkflowDocument,
   WorkflowPromoteData,
   WorkflowPromoteRequest,
+  WorkflowPromotionTarget,
   WorkflowRequiredPlugin,
   RepoWorkflowSource,
   WorkflowSource,
   WorkflowSummary,
 } from '@ignite/api';
-import { AddressBookEntryNamePattern, makeWorkflowDocumentSchema, stripGitUrlCredentials, WorkflowNamePattern } from '@ignite/api';
+import { AddressBookEntryNamePattern, AddressBookFileSchema, makeWorkflowDocumentSchema, stripGitUrlCredentials, WorkflowNamePattern } from '@ignite/api';
 import { normalizeRepoUrl } from '@ignite/plugin-types';
 import { RepoService, type PromotionSourceInspection } from '../repos/RepoService.js';
 import { VersionStore, type VersionRecord } from '../repos/VersionStore.js';
@@ -25,11 +26,15 @@ import { ArtifactFreezeService } from '../deployments/ArtifactFreezeService.js';
 import type { FrozenInputs } from '@ignite/api';
 import { AddressBookService, addressBookRelPath, resolveBookEntry, type ContextualBook } from '../addressBook/AddressBookService.js';
 import { MAX_ADDRESS_BOOK_BYTES, hashAddressBookRaw, normalizeAddressBookEntries, parseAddressBook } from '../addressBook/AddressBookStore.js';
+import { LocalWorkflowStore } from './LocalWorkflowStore.js';
 
 type PreviewRequest = Extract<WorkflowPromoteRequest, { mode: 'preview' }>;
 type ApplyRequest = Extract<WorkflowPromoteRequest, { mode: 'apply' }>;
 type PreviewData = Extract<WorkflowPromoteData, { mode: 'preview' }>;
 type ApplyData = Extract<WorkflowPromoteData, { mode: 'apply' }>;
+type LegacyRepoTarget = { repoPathOrUrl: string; name: string };
+type LegacyPreviewRequest = Omit<PreviewRequest, 'target'> & { target: LegacyRepoTarget };
+type LegacyApplyRequest = Omit<ApplyRequest, 'target'> & { target: LegacyRepoTarget };
 
 interface WorkflowFiles {
   readFile(path: string): Promise<string | null>;
@@ -56,6 +61,8 @@ export interface WorkflowPromotionServiceDeps {
   validateTargetRepo: (repo: string) => Promise<boolean>;
   getVersionRecord: (url: string, commit: string) => Promise<VersionRecord | undefined>;
   contextualBook: (profileId: string, workflow?: { repoPathOrUrl: string }) => Promise<ContextualBook>;
+  writeLocalBook: (profileId: string, entries: AddressBookEntry[], baseHash: string) => Promise<unknown>;
+  localWorkflows: Pick<LocalWorkflowStore, 'read' | 'write'>;
 }
 
 export class WorkflowPromotionError extends Error {
@@ -89,23 +96,34 @@ export class WorkflowPromotionService {
       validateTargetRepo: deps?.validateTargetRepo ?? ((repo) => repos.isExistingGitRepository(repo)),
       getVersionRecord: deps?.getVersionRecord ?? ((url, commit) => new VersionStore().get(url, commit)),
       contextualBook: deps?.contextualBook ?? ((profileId, workflow) => new AddressBookService().contextual(profileId, workflow)),
+      writeLocalBook: deps?.writeLocalBook ?? ((profileId, entries, baseHash) => new AddressBookService().writeLocal(profileId, entries, baseHash)),
+      localWorkflows: deps?.localWorkflows ?? new LocalWorkflowStore(),
     };
   }
 
   async promote(request: PreviewRequest, profileId: string): Promise<PreviewData>;
   async promote(request: ApplyRequest, profileId: string): Promise<ApplyData>;
-  async promote(request: WorkflowPromoteRequest, profileId: string): Promise<WorkflowPromoteData> {
-    this.validateTarget(request.target);
-    return request.mode === 'preview' ? this.preview(request, profileId) : this.apply(request, profileId);
+  async promote(request: LegacyPreviewRequest, profileId: string): Promise<PreviewData>;
+  async promote(request: LegacyApplyRequest, profileId: string): Promise<ApplyData>;
+  async promote(request: WorkflowPromoteRequest | LegacyPreviewRequest | LegacyApplyRequest, profileId: string): Promise<WorkflowPromoteData> {
+    const normalized = ('kind' in request.target ? request : { ...request, target: { kind: 'repo', ...request.target } }) as WorkflowPromoteRequest;
+    this.validateTarget(normalized.target);
+    return normalized.mode === 'preview' ? this.preview(normalized, profileId) : this.apply(normalized, profileId);
   }
 
   private async preview(request: PreviewRequest, profileId: string): Promise<PreviewData> {
-    if (!(await this.deps.validateTargetRepo(request.target.repoPathOrUrl)))
+    if (request.target.kind === 'repo' && !(await this.deps.validateTargetRepo(request.target.repoPathOrUrl)))
       throw new WorkflowPromotionError(422, 'PROMOTION_TARGET_INVALID', 'Promotion target must be an existing git repository');
-    const { plan, run } = await this.resolveInput(request, profileId);
+    const { plan, run, document, sourceDocHash } = await this.resolveInput(request, profileId);
     const sources: PreviewData['sources'] = [];
     const inspections = new Map<string, PromotionSourceInspection>();
-    for (const source of plan.contracts) {
+    if (document) {
+      for (const source of document.sources) {
+        if (source.origin === 'contract-type') sources.push({ sourceId: source.id, origin: 'contract-type', commit: source.contentHash, tagChoices: [], dirty: false });
+        else sources.push({ sourceId: source.id, origin: source.repo.url, commit: source.repo.commit, tagChoices: source.repo.refKind === 'tag' && source.repo.ref ? [source.repo.ref] : [], dirty: false });
+      }
+    }
+    for (const source of plan?.contracts ?? []) {
       if (source.origin === 'contract-type') {
         sources.push({ sourceId: source.id, origin: 'contract-type', commit: source.contentHash, tagChoices: [], dirty: false });
         continue;
@@ -123,32 +141,32 @@ export class WorkflowPromotionService {
         sources.push({ sourceId: source.id, origin: '', commit: '', tagChoices: [], dirty: false, error: error instanceof Error ? error.message : String(error) });
       }
     }
-    const file = workflowPath(request.target.name);
-    const nameCollision = (await this.deps.readTargetFile(request.target.repoPathOrUrl, file, profileId)) !== null;
-    const targetBookRaw = (await this.deps.readTargetFile(request.target.repoPathOrUrl, addressBookRelPath, profileId)) ?? '';
-    let targetEntries: AddressBookEntry[] = [];
-    try {
-      targetEntries = targetBookRaw ? parseAddressBook(targetBookRaw).entries : [];
-    } catch (error) {
-      throw new WorkflowPromotionError(422, 'PROMOTION_TARGET_BOOK_INVALID', `Target address book is invalid: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    const referencedEntries = await this.referencedEntries(plan, run, profileId, targetEntries);
+    const nameCollision = request.target.kind === 'repo'
+      ? (await this.deps.readTargetFile(request.target.repoPathOrUrl, workflowPath(request.target.name), profileId)) !== null
+      : await this.deps.localWorkflows.read(profileId, request.target.name).then(() => true).catch((error) => {
+        if (error instanceof WorkflowPromotionError || (error as { code?: string }).code === 'WORKFLOW_NOT_FOUND') return false;
+        throw error;
+      });
+    const target = await this.targetBook(request.target, profileId);
+    const referencedEntries = await this.referencedEntries({ plan, run, document }, request, profileId, target.entries);
     const previewId = crypto.randomUUID();
-    this.previews.set(previewId, { target: targetKey(request.target), inputKey: inputKey(request), sources, inspections, referencedEntries, targetBookHash: hashAddressBookRaw(targetBookRaw), targetEntries });
+    this.previews.set(previewId, { target: targetKey(request.target), inputKey: inputKey(request, profileId, sourceDocHash), sources, inspections, referencedEntries, targetBookHash: target.bookHash, targetEntries: target.entries });
     while (this.previews.size > 128) this.previews.delete(this.previews.keys().next().value!);
     return { mode: 'preview', previewId, sources, referencedEntries, nameCollision };
   }
 
   private async apply(request: ApplyRequest, profileId: string): Promise<ApplyData> {
     const snapshot = this.previews.get(request.previewId);
-    if (!snapshot || snapshot.target !== targetKey(request.target) || snapshot.inputKey !== inputKey(request))
+    if (!snapshot || snapshot.target !== targetKey(request.target))
       throw new WorkflowPromotionError(409, 'PROMOTION_PREVIEW_STALE', 'Promotion preview is missing or no longer matches this request');
-    const { plan, run } = await this.resolveInput(request, profileId);
+    const { plan, run, document: sourceDocument, sourceDocHash } = await this.resolveInput(request, profileId);
+    if (snapshot.inputKey !== inputKey(request, profileId, sourceDocHash))
+      throw new WorkflowPromotionError(409, 'PROMOTION_PREVIEW_STALE', 'Promotion preview is missing or no longer matches this request');
     const previewErrors = snapshot.sources.filter((source) => source.error);
     if (previewErrors.length) throw new WorkflowPromotionError(422, 'PROMOTION_SOURCE_INVALID', previewErrors.map((source) => `${source.sourceId}: ${source.error}`).join('; '));
 
     const pins = new Map<string, RepoWorkflowSource['repo']>();
-    for (const source of plan.contracts) {
+    for (const source of plan?.contracts ?? []) {
       if (source.origin === 'contract-type') continue;
       if (source.pin) { pins.set(source.id, globalThis.structuredClone(source.pin)); continue; }
       const before = snapshot.inspections.get(source.id);
@@ -172,7 +190,7 @@ export class WorkflowPromotionService {
     }
 
     let document: WorkflowDocument;
-    try { document = await this.buildDocument(plan, run, pins, request.hooks, profileId); }
+    try { document = sourceDocument ?? await this.buildDocument(plan!, run, pins, request.hooks, profileId); }
     catch (error) {
       if (error instanceof WorkflowPromotionError) throw error;
       throw new WorkflowPromotionError(422, 'PROMOTION_DOCUMENT_INVALID', error instanceof Error ? error.message : String(error));
@@ -184,10 +202,12 @@ export class WorkflowPromotionService {
     } catch (error) {
       throw new WorkflowPromotionError(422, 'PROMOTION_DOCUMENT_INVALID', error instanceof Error ? error.message : String(error));
     }
-    const warnings = await this.localFallbackWarnings(plan, pins);
+    const warnings = plan ? await this.localFallbackWarnings(plan, pins) : [];
     const raw = `${JSON.stringify(document, null, 2)}\n`;
     const docHash = crypto.createHash('sha256').update(raw).digest('hex');
     const uniqueAdoptions = [...new Set(request.adoptRunIds ?? [])];
+    if (request.target.kind === 'local' && uniqueAdoptions.length)
+      throw new WorkflowPromotionError(422, 'PROMOTION_ADOPTION_UNSUPPORTED', 'Local workflows cannot adopt deployment artifacts');
     // Resolve every adopted run against the current profile and render every
     // artifact before entering the write transaction. A bad adoption can
     // therefore never leave the workflow file applied on its own.
@@ -198,59 +218,97 @@ export class WorkflowPromotionService {
       const artifact = await this.deps.renderRunArtifact(profileId, runId);
       adoptedArtifacts.set(runId, `${JSON.stringify(artifact, null, 2)}\n`);
     }
-    await this.deps.withWorkflowWriteLock(request.target.repoPathOrUrl, async (files) => {
-      const existing = await files.readFile(workflowPath(request.target.name));
-      if (existing !== null && !request.overwrite)
-        throw new WorkflowPromotionError(409, 'WORKFLOW_NAME_CONFLICT', `Workflow ${request.target.name} already exists`);
-      let priorBook: string | null = null;
-      let wroteBook = false;
-      let wroteWorkflow = false;
-      const priorArtifacts = new Map<string, string | null>();
-      const writtenArtifacts: string[] = [];
-      try {
-      if (snapshot.referencedEntries.length) {
-        priorBook = await files.readFile(addressBookRelPath);
-        const currentBook = priorBook ?? '';
-        if (hashAddressBookRaw(currentBook) !== snapshot.targetBookHash) throw new WorkflowPromotionError(409, 'PROMOTION_BOOK_CONFLICT', 'Target address book changed since preview');
-        let currentEntries: AddressBookEntry[];
+    const target = request.target;
+    if (target.kind === 'repo') {
+      await this.deps.withWorkflowWriteLock(target.repoPathOrUrl, async (files) => {
+        const existing = await files.readFile(workflowPath(target.name));
+        if (existing !== null && !request.overwrite)
+          throw new WorkflowPromotionError(409, 'WORKFLOW_NAME_CONFLICT', `Workflow ${target.name} already exists`);
+        let priorBook: string | null = null;
+        let wroteBook = false;
+        let wroteWorkflow = false;
+        const priorArtifacts = new Map<string, string | null>();
+        const writtenArtifacts: string[] = [];
         try {
-          currentEntries = currentBook ? parseAddressBook(currentBook).entries : [];
+          if (addressBook.copies.length) {
+            priorBook = await files.readFile(addressBookRelPath);
+            const currentBook = priorBook ?? '';
+            if (hashAddressBookRaw(currentBook) !== snapshot.targetBookHash) throw new WorkflowPromotionError(409, 'PROMOTION_BOOK_CONFLICT', 'Target address book changed since preview');
+            const bookRaw = promotedBookRaw(currentBook, addressBook.copies);
+            await files.writeFile(addressBookRelPath, bookRaw);
+            wroteBook = true;
+          }
+          await files.writeFile(workflowPath(target.name), raw);
+          wroteWorkflow = true;
+          for (const runId of uniqueAdoptions) {
+            const artifactPath = `ignite/deployments/${target.name}/${runId}.json`;
+            priorArtifacts.set(artifactPath, await files.readFile(artifactPath));
+            await files.writeFile(artifactPath, adoptedArtifacts.get(runId)!);
+            writtenArtifacts.push(artifactPath);
+          }
         } catch (error) {
-          throw new WorkflowPromotionError(422, 'PROMOTION_TARGET_BOOK_INVALID', `Target address book is invalid: ${error instanceof Error ? error.message : String(error)}`);
+          // Restore every file independently so one failed restore cannot
+          // leave the others applied.
+          const restores: Array<[string, string | null]> = [
+            ...writtenArtifacts.reverse().map((path): [string, string | null] => [path, priorArtifacts.get(path) ?? null]),
+            ...(wroteWorkflow ? [[workflowPath(target.name), existing] as [string, string | null]] : []),
+            ...(wroteBook ? [[addressBookRelPath, priorBook] as [string, string | null]] : []),
+          ];
+          const failed: string[] = [];
+          for (const [path, contents] of restores) {
+            try { await files.restoreFile(path, contents); } catch { failed.push(path); }
+          }
+          if (failed.length) throw new WorkflowPromotionError(409, 'PROMOTION_ROLLBACK_INCOMPLETE', `Promotion failed and these files could not be restored: ${failed.join(', ')}`);
+          throw error;
         }
-        const entries = normalizeAddressBookEntries(mergePromotionEntries(currentEntries, addressBook.copies));
-        const bookRaw = `${JSON.stringify({ schemaVersion: 1, entries }, null, 2)}\n`;
-        if (Buffer.byteLength(bookRaw) > MAX_ADDRESS_BOOK_BYTES) throw new WorkflowPromotionError(422, 'PROMOTION_TARGET_BOOK_TOO_LARGE', 'Target address book would exceed 256 KiB');
-        await files.writeFile(addressBookRelPath, bookRaw);
-        wroteBook = true;
-      }
-      await files.writeFile(workflowPath(request.target.name), raw);
-      wroteWorkflow = true;
-      for (const runId of uniqueAdoptions) {
-        const artifactPath = `ignite/deployments/${request.target.name}/${runId}.json`;
-        priorArtifacts.set(artifactPath, await files.readFile(artifactPath));
-        await files.writeFile(artifactPath, adoptedArtifacts.get(runId)!);
-        writtenArtifacts.push(artifactPath);
-      }
-      } catch (error) {
-        for (const artifactPath of writtenArtifacts.reverse()) await files.restoreFile(artifactPath, priorArtifacts.get(artifactPath) ?? null);
-        if (wroteWorkflow) await files.restoreFile(workflowPath(request.target.name), existing);
-        if (wroteBook) await files.restoreFile(addressBookRelPath, priorBook);
+      }, profileId);
+    } else {
+      const existing = await this.deps.localWorkflows.read(profileId, request.target.name).catch((error) => {
+        if ((error as { code?: string }).code === 'WORKFLOW_NOT_FOUND') return undefined;
         throw error;
+      });
+      if (existing && !request.overwrite)
+        throw new WorkflowPromotionError(409, 'WORKFLOW_NAME_CONFLICT', `Workflow ${request.target.name} already exists`);
+      if (addressBook.copies.length) {
+        const local = await this.deps.contextualBook(profileId);
+        if (local.bookHash !== snapshot.targetBookHash) throw new WorkflowPromotionError(409, 'PROMOTION_BOOK_CONFLICT', 'Target address book changed since preview');
+        await this.deps.writeLocalBook(profileId, mergePromotionEntries(local.file.entries, addressBook.copies), local.bookHash);
       }
-    }, profileId);
+      await this.deps.localWorkflows.write(profileId, target.name, document, existing?.docHash);
+    }
     this.previews.delete(request.previewId);
     return { mode: 'apply', workflow: summary(request.target.name, document), docHash, ...(warnings.length ? { warnings } : {}) };
   }
 
-  private async referencedEntries(plan: DeploymentPlan, run: RunRecord | undefined, profileId: string, targetEntries: AddressBookEntry[]): Promise<PreviewData['referencedEntries']> {
-    if (run?.bookResolutions) return referencesFromRun(run, targetEntries);
+  private async targetBook(target: WorkflowPromotionTarget, profileId: string): Promise<{ entries: AddressBookEntry[]; bookHash: string }> {
+    if (target.kind === 'local') {
+      const local = await this.deps.contextualBook(profileId);
+      return { entries: local.file.entries, bookHash: local.bookHash };
+    }
+    const raw = (await this.deps.readTargetFile(target.repoPathOrUrl, addressBookRelPath, profileId)) ?? '';
+    try {
+      return { entries: raw ? parseAddressBook(raw).entries : [], bookHash: hashAddressBookRaw(raw) };
+    } catch (error) {
+      throw new WorkflowPromotionError(422, 'PROMOTION_TARGET_BOOK_INVALID', `Target address book is invalid: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  // Pointers resolve against the book the source belongs to: the bound
+  // workflow's repo book for a repo-workflow draft, the profile-local book
+  // otherwise. Resolving a repo draft against the local book would copy a
+  // same-named local entry's address into the target repo.
+  private async referencedEntries(input: { plan?: DeploymentPlan; run?: RunRecord; document?: WorkflowDocument }, request: Pick<WorkflowPromoteRequest, 'plan' | 'runId' | 'source' | 'workflow'>, profileId: string, targetEntries: AddressBookEntry[]): Promise<PreviewData['referencedEntries']> {
+    if (input.run?.bookResolutions) return referencesFromRun(input.run, targetEntries);
+    const plan = input.plan ?? (input.document ? { steps: input.document.steps, chains: input.document.defaultChains ?? [] } as unknown as DeploymentPlan : undefined);
+    if (!plan) return [];
     const needed = bookPointerChains(plan);
     if (!needed.size) return [];
-    const book = await this.deps.contextualBook(profileId);
+    const binding = request.workflow ?? input.run?.workflow;
+    const book = await this.deps.contextualBook(profileId, binding && !binding.local ? binding : undefined);
     return [...needed.entries()].map(([name, chainIds]) => {
       const entry = book.file.entries.find((candidate) => candidate.name === name);
       if (!entry) throw new WorkflowPromotionError(422, 'PROMOTION_BOOK_ENTRY_MISSING', `Address book entry ${name} no longer exists`);
+      if (!chainIds.size) return promotionBookPreview(entry, {}, book.source, book.bookHash, targetEntries);
       const resolutions = Object.fromEntries([...chainIds].map((chainId) => {
         const address = resolveBookEntry(entry, chainId);
         if (!address) throw new WorkflowPromotionError(422, 'PROMOTION_BOOK_ENTRY_UNRESOLVED', `Address book entry ${name} is unresolved on chain ${chainId}`);
@@ -332,15 +390,19 @@ export class WorkflowPromotionService {
     return warnings;
   }
 
-  private async resolveInput(request: Pick<WorkflowPromoteRequest, 'plan' | 'runId'>, profileId: string): Promise<{ plan: DeploymentPlan; run?: RunRecord }> {
+  private async resolveInput(request: Pick<WorkflowPromoteRequest, 'plan' | 'runId' | 'source'>, profileId: string): Promise<{ plan?: DeploymentPlan; run?: RunRecord; document?: WorkflowDocument; sourceDocHash?: string }> {
     if (request.plan) return { plan: globalThis.structuredClone(request.plan) };
+    if (request.source?.kind === 'local') {
+      const source = await this.deps.localWorkflows.read(profileId, request.source.name);
+      return { document: source.document, sourceDocHash: source.docHash };
+    }
     if (!request.runId) throw new WorkflowPromotionError(400, 'PROMOTION_INPUT_REQUIRED', 'Exactly one of plan or runId is required');
     const run = await this.deps.getRun(profileId, request.runId);
     if (!run) throw new WorkflowPromotionError(404, 'DEPLOYMENT_RUN_NOT_FOUND', `Deployment run not found: ${request.runId}`);
     return { plan: hydrateRunBookPointers(run), run };
   }
 
-  private validateTarget(target: { repoPathOrUrl: string; name: string }): void {
+  private validateTarget(target: WorkflowPromotionTarget): void {
     if (!WorkflowNamePattern.test(target.name)) throw new WorkflowPromotionError(400, 'WORKFLOW_NAME_INVALID', 'Workflow name is invalid');
   }
 }
@@ -355,9 +417,11 @@ async function requiredPlugin(id: string): Promise<WorkflowRequiredPlugin> {
   };
 }
 function workflowPath(name: string): string { return `ignite/workflows/${name}.json`; }
-function targetKey(target: { repoPathOrUrl: string; name: string }): string { return `${target.repoPathOrUrl}\0${target.name}`; }
-function inputKey(request: Pick<WorkflowPromoteRequest, 'plan' | 'runId'>): string {
-  return request.runId ? `run:${request.runId}` : `plan:${crypto.createHash('sha256').update(JSON.stringify(request.plan)).digest('hex')}`;
+function targetKey(target: WorkflowPromotionTarget): string { return target.kind === 'repo' ? `repo:${target.repoPathOrUrl}\0${target.name}` : `local:${target.name}`; }
+function inputKey(request: Pick<WorkflowPromoteRequest, 'plan' | 'runId' | 'source' | 'workflow'>, profileId?: string, sourceDocHash?: string): string {
+  if (request.runId) return `run:${request.runId}`;
+  if (request.source) return `local:${profileId ?? ''}:${request.source.name}:${sourceDocHash ?? ''}`;
+  return `plan:${crypto.createHash('sha256').update(JSON.stringify([request.plan, request.workflow ?? null])).digest('hex')}`;
 }
 function summary(name: string, document: WorkflowDocument): WorkflowSummary {
   return { name, valid: true, sourceCount: document.sources.length, stepCount: document.steps.length, hooks: document.outputs.hooks };
@@ -471,7 +535,7 @@ function referencesFromRun(run: RunRecord, targetEntries: AddressBookEntry[]): P
     current.promotedUses.push({ stepId: item.stepId, argPath: item.argPath, chains });
     grouped.set(item.entry, current);
   }
-  return [...grouped.entries()].map(([name, item]) => {
+  return [...grouped.entries()].filter(([, item]) => Object.keys(item.resolutions).length > 0).map(([name, item]) => {
     const addresses = Object.values(item.resolutions);
     const entry: AddressBookEntry = addresses.every((address) => address.toLowerCase() === addresses[0]?.toLowerCase()) ? { name, address: addresses[0]! } : { name, perChain: { ...item.resolutions } };
     return promotionBookPreview(entry, item.resolutions, item.source, item.bookHash, targetEntries, item.promotedUses);
@@ -483,6 +547,28 @@ function sameEntryAddresses(left: AddressBookEntry, right: AddressBookEntry): bo
   if (address(left.address) !== address(right.address)) return false;
   const keys = new Set([...Object.keys(left.perChain ?? {}), ...Object.keys(right.perChain ?? {})]);
   return [...keys].every((key) => address(left.perChain?.[key]) === address(right.perChain?.[key]));
+}
+
+// Every book write goes through the shared file schema, so promotion can
+// never leave a file on disk that later reads reject (entry cap, an entry
+// with neither a global nor a per-chain address).
+function promotedBookRaw(currentBook: string, copies: AddressBookEntry[]): string {
+  let currentEntries: AddressBookEntry[];
+  try {
+    currentEntries = currentBook ? parseAddressBook(currentBook).entries : [];
+  } catch (error) {
+    throw new WorkflowPromotionError(422, 'PROMOTION_TARGET_BOOK_INVALID', `Target address book is invalid: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  let entries: AddressBookEntry[];
+  try {
+    entries = normalizeAddressBookEntries(AddressBookFileSchema.parse({ schemaVersion: 1, entries: mergePromotionEntries(currentEntries, copies) }).entries);
+  } catch (error) {
+    if (error instanceof WorkflowPromotionError) throw error;
+    throw new WorkflowPromotionError(422, 'PROMOTION_TARGET_BOOK_INVALID', `Promoted address book would be invalid: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const raw = `${JSON.stringify({ schemaVersion: 1, entries }, null, 2)}\n`;
+  if (Buffer.byteLength(raw) > MAX_ADDRESS_BOOK_BYTES) throw new WorkflowPromotionError(422, 'PROMOTION_TARGET_BOOK_TOO_LARGE', 'Target address book would exceed 256 KiB');
+  return raw;
 }
 
 function mergePromotionEntries(current: AddressBookEntry[], copies: AddressBookEntry[]): AddressBookEntry[] {

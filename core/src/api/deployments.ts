@@ -13,6 +13,10 @@ import type {
   RunRecord,
   ValidateDeploymentData,
   ValidateDeploymentRequest,
+  StorageSlotChangesData,
+  StorageSlotChangesRequest,
+  EventSignatureData,
+  EventSignatureQuery,
   WorkflowDocument,
   WorkflowRunBinding,
   WorkflowRunRequest,
@@ -40,10 +44,14 @@ import { sendCaughtError } from './utils/errors.js';
 import { RepoService } from '../repos/RepoService.js';
 import { WorkflowHttpError, readWorkflowDocument } from './workflows.js';
 import { InstalledWorkflowStore } from '../workflows/InstalledWorkflowStore.js';
+import { LocalWorkflowStore } from '../workflows/LocalWorkflowStore.js';
+import { storageSlotChanges } from '../deployments/validation.js';
+import { lookupEventSignature } from '../deployments/eventSignatures.js';
 
 type ProfileSource = { getCurrentProfile(): string };
 type RunIdParams = { runId: string };
 type ResolveLaneParams = { runId: string; chainId: string };
+let storageTraceInFlight = false;
 export interface DeploymentHandlerDeps {
   engine: Pick<DeployEngine, 'launch' | 'resolveLane' | 'resume' | 'abort'>;
   getProfileManager: () => Promise<ProfileSource>;
@@ -75,6 +83,16 @@ export interface DeploymentHandlerDeps {
   deploymentTypes: Pick<DeploymentTypeService, 'prepare'>;
   readWorkflow: (repoPathOrUrl: string, name: string) => Promise<{ document: WorkflowDocument; raw: string; docHash: string }>;
   installedWorkflows: Pick<InstalledWorkflowStore, 'get'>;
+  localWorkflows: Pick<LocalWorkflowStore, 'read'>;
+  storageSlotChanges: (
+    plan: StorageSlotChangesRequest['plan'],
+    rpcSelection: StorageSlotChangesRequest['rpcSelection'],
+    chainId: number,
+    stepId: string,
+    baseBlock?: number,
+    opts?: { profileId?: string },
+  ) => Promise<StorageSlotChangesData>;
+  lookupEventSignature: (topic0: EventSignatureQuery['topic0']) => Promise<string | undefined>;
 }
 
 export function createDeploymentHandlers(
@@ -117,6 +135,12 @@ export function createDeploymentHandlers(
     readWorkflow:
       deps?.readWorkflow ?? ((repoPathOrUrl, name) => readWorkflowDocument(RepoService.getInstance(), repoPathOrUrl, name, process.env.NODE_ENV === 'development')),
     installedWorkflows: deps?.installedWorkflows ?? new InstalledWorkflowStore(),
+    localWorkflows: deps?.localWorkflows ?? new LocalWorkflowStore(),
+    storageSlotChanges:
+      deps?.storageSlotChanges ??
+      ((plan, rpcSelection, chainId, stepId, baseBlock, opts) =>
+        storageSlotChanges(plan, rpcSelection, chainId, stepId, baseBlock, opts)),
+    lookupEventSignature: deps?.lookupEventSignature ?? lookupEventSignature,
   };
   const profileId = async () =>
     (await d.getProfileManager()).getCurrentProfile();
@@ -139,7 +163,8 @@ export function createDeploymentHandlers(
           ? 500
           : error.code === ErrorCodes.DEPLOYMENT_RUN_NOT_FOUND
             ? 404
-            : error.code === ErrorCodes.STALE_RESOLVE
+          : error.code === ErrorCodes.STALE_RESOLVE ||
+              error.code === ErrorCodes.DEPLOYMENT_STORAGE_TRACE_BUSY
               ? 409
               : error.code === 'BOOK_OUT_OF_SYNC'
                 ? 409
@@ -170,7 +195,15 @@ export function createDeploymentHandlers(
   // own current profile internally; that pre-existing behavior is out of scope.
   const workflowContext = async (profile: string, workflow: WorkflowRunRequest | undefined, plan: ValidateDeploymentRequest['plan']) => {
     if (!workflow) return undefined;
-    const read = await d.readWorkflow(workflow.repoPathOrUrl, workflow.name);
+    const read = workflow.local
+      ? await d.localWorkflows.read(profile, workflow.name)
+      : await d.readWorkflow(workflow.repoPathOrUrl, workflow.name);
+    if (workflow.local) {
+      const undeclared = workflow.hooks.filter((hook) => !read.document.outputs.hooks.includes(hook));
+      if (undeclared.length > 0) throw new IgniteError('Selected hooks are not declared by the workflow', 'WORKFLOW_HOOK_NOT_DECLARED', { pluginIds: undeclared });
+      validateExternalResolutions(plan, workflow.resolutions ?? []);
+      return { document: read.document, binding: { ...workflow, docHash: read.docHash } };
+    }
     const installed = await d.installedWorkflows.get(profile, workflow.repoPathOrUrl, workflow.name);
     if (!installed?.installed || installed.installed.docHash !== read.docHash)
       throw new WorkflowHttpError(409, 'WORKFLOW_OUT_OF_SYNC', `Workflow ${workflow.name} is out of sync; install or update it before running`);
@@ -212,6 +245,49 @@ export function createDeploymentHandlers(
         return deploymentError(reply, error);
       }
     },
+    getStorageSlotChanges: async (
+      request: FastifyRequest<{ Body: StorageSlotChangesRequest }>,
+      reply: FastifyReply,
+    ): Promise<IApiResponse<StorageSlotChangesData>> => {
+      let ownsStorageTrace = false;
+      try {
+        if (storageTraceInFlight)
+          throw new IgniteError(
+            'A storage trace is already running. Try again after it finishes.',
+            ErrorCodes.DEPLOYMENT_STORAGE_TRACE_BUSY,
+          );
+        storageTraceInFlight = true;
+        ownsStorageTrace = true;
+        const body = request.body;
+        const data = await d.storageSlotChanges(
+          body.plan,
+          body.rpcSelection,
+          body.chainId,
+          body.stepId,
+          body.baseBlock,
+          { profileId: await profileId() },
+        );
+        return reply.status(200).send({ data });
+      } catch (error) {
+        return deploymentError(reply, error instanceof IgniteError ? error : new IgniteError(
+          error instanceof Error ? error.message : String(error),
+          ErrorCodes.DEPLOYMENT_VALIDATION_FAILED,
+        ));
+      } finally {
+        if (ownsStorageTrace) storageTraceInFlight = false;
+      }
+    },
+    lookupEventSignature: async (
+      request: FastifyRequest<{ Querystring: EventSignatureQuery }>,
+      reply: FastifyReply,
+    ): Promise<IApiResponse<EventSignatureData>> => {
+      try {
+        const signature = await d.lookupEventSignature(request.query.topic0);
+        return reply.status(200).send({ data: signature ? { signature } : {} });
+      } catch (error) {
+        return deploymentError(reply, error);
+      }
+    },
     prepareDeploymentStep: async (
       request: FastifyRequest<{ Body: PrepareStepRequest }>,
       reply: FastifyReply
@@ -230,7 +306,7 @@ export function createDeploymentHandlers(
           contracts: body.contracts,
           steps: body.steps,
           chains: body.chainIds,
-          signers: {},
+          signers: body.signers ?? {},
         };
         try {
           validateDependencies(plan);
@@ -323,21 +399,23 @@ export function createDeploymentHandlers(
             };
             continue;
           }
-          if (step.strategy?.kind !== 'create2')
+          if (step.strategy?.kind !== 'create2' && step.strategy?.kind !== 'create3')
             throw new IgniteError(
-              'Only create2 and plugin steps can be prepared',
+              'Only create2, create3 and plugin steps can be prepared',
               'PREPARE_STRATEGY_INVALID'
             );
           const salt = effectiveSalt(step.strategy, chainId);
           if (!salt)
             throw new IgniteError(
-              `No create2 salt is available for chain ${chainId}`,
+              `No ${step.strategy.kind} salt is available for chain ${chainId}`,
               'CREATE2_SALT_REQUIRED'
             );
           chains[String(chainId)] = {
             salt,
             initcodeHash,
-            predictedAddress: predictCreate2Address(salt, initcodeHash),
+            predictedAddress: step.strategy.kind === 'create3'
+              ? (predictions[step.id]?.predictedAddress ?? (() => { throw new IgniteError(`No create3 prediction for ${step.id} on chain ${chainId}`, 'CREATE3_PREDICTION_FAILED'); })())
+              : predictCreate2Address(salt, initcodeHash),
             notes: [],
           };
         }
