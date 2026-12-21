@@ -1,4 +1,4 @@
-import { encodeFunctionData, toFunctionSignature, type AbiFunction, type AbiParameter } from 'viem';
+import { toFunctionSignature, type AbiFunction, type AbiParameter } from 'viem';
 import {
   BookPointerSchema,
   EncodedCallValueSchema,
@@ -10,7 +10,7 @@ import {
   type WorkflowRunBinding,
 } from '@ignite/api';
 import { IgniteError } from '../types/errors.js';
-import { callAbiItem, callTargetAbi as resolveCallTargetAbi, mergeArgs, toConstructorArgs } from '../deployments/resolver.js';
+import { callAbiItem, callTargetAbi as resolveCallTargetAbi, mergeArgs } from '../deployments/resolver.js';
 import { AddressBookService, resolveBookEntry } from './AddressBookService.js';
 
 export interface BookResolverDeps {
@@ -126,14 +126,18 @@ function resolveValue(parameter: AbiParameter, value: unknown, path: string, con
       try { return toFunctionSignature(item as AbiFunction) === encoded.data.$encode.fn; } catch { return false; }
     });
     if (!fn) throw new IgniteError(`Encoded call function ${encoded.data.$encode.fn} is not in the frozen ABI`, 'ENCODED_CALL_FUNCTION_NOT_FOUND', { stepId: context.stepId, argPath: path });
-    const args: ArgValues = {};
+    // Substitute $book pointers inside the call but keep the $encode block:
+    // its other args may hold $ref step pointers that only resolve at run
+    // time, and the engine encodes $encode (refs included) per chain then.
+    // Encoding here would hand an unresolved $ref to the ABI encoder.
+    const args: ArgValues = { ...(encoded.data.$encode.args ?? {}) };
     for (let index = 0; index < fn.inputs.length; index += 1) {
       const input = fn.inputs[index]!;
       const key = input.name || `arg${index}`;
-      if (Object.prototype.hasOwnProperty.call(encoded.data.$encode.args ?? {}, key))
-        args[key] = resolveValue(input, encoded.data.$encode.args![key], `${path}.$encode.${key}`, context);
+      if (Object.prototype.hasOwnProperty.call(args, key))
+        args[key] = resolveValue(input, args[key], `${path}.$encode.${key}`, context) as ArgValues[string];
     }
-    return encodeFunctionData({ abi: [fn], functionName: fn.name, args: toConstructorArgs(fn.inputs, args, 'call') as never });
+    return { $encode: { ...encoded.data.$encode, args } };
   }
   const array = parameter.type.match(/^(.*)\[([0-9]*)\]$/);
   if (array && Array.isArray(value))

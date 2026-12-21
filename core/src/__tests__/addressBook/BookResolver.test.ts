@@ -153,4 +153,57 @@ describe('book pointer resolution', () => {
       details: { stepId: 'deploy', argPath: 'args.recipient' },
     });
   });
+
+  // Review item: a $book pointer inside $encode used to force eager encoding
+  // at validation time, so a sibling $ref (only resolvable at run time) hit
+  // the ABI encoder unresolved and failed with ARG_TYPE_MISMATCH.
+  it('substitutes $book inside $encode and keeps sibling $ref for the run', async () => {
+    const proxyPlan: DeploymentPlan = {
+      schemaVersion: 1,
+      contracts: [
+        { id: 'proxy', repoPathOrUrl: '/repo', frameworkId: 'foundry', artifactPath: 'Proxy.json', contractName: 'Proxy', sourcePath: 'src/Proxy.sol' },
+        { id: 'impl', repoPathOrUrl: '/repo', frameworkId: 'foundry', artifactPath: 'Impl.json', contractName: 'Impl', sourcePath: 'src/Impl.sol' },
+      ],
+      steps: [
+        { id: 'impl', kind: 'deploy', contractId: 'impl' },
+        {
+          id: 'proxy',
+          kind: 'deploy',
+          contractId: 'proxy',
+          args: {
+            data: {
+              $encode: {
+                contractId: 'impl',
+                fn: 'initialize(address,address)',
+                args: { owner: { $book: { name: 'treasury' } }, peer: { $ref: { kind: 'step', stepId: 'impl' } } },
+              },
+            },
+          },
+        },
+      ],
+      chains: [1, 10],
+      signers: {},
+    };
+    const proxyFrozen: FrozenInputs = {
+      proxy: { ...frozen.contract!, abi: [{ type: 'constructor', inputs: [{ name: 'data', type: 'bytes' }] }] },
+      impl: {
+        ...frozen.contract!,
+        abi: [{ type: 'function', name: 'initialize', stateMutability: 'nonpayable', outputs: [], inputs: [{ name: 'owner', type: 'address' }, { name: 'peer', type: 'address' }] }],
+      },
+    };
+    const result = await resolveBookPointers(proxyPlan, proxyFrozen, 'profile', undefined, { books });
+    const proxy = result.plan.steps[1]!;
+    // Addresses compare case-insensitively: the resolver returns EIP-55
+    // checksummed values and the chain-10 fixture is not checksummed.
+    for (const [chainId, owner] of [['1', address], ['10', '0x876543210fedCBA9876543210fEdcba987654321']] as const) {
+      const data = proxy.argsPerChain?.[chainId]?.data as { $encode: { contractId: string; fn: string; args: { owner: string; peer: unknown } } };
+      expect(data.$encode.contractId).toBe('impl');
+      expect(data.$encode.fn).toBe('initialize(address,address)');
+      expect(data.$encode.args.owner.toLowerCase()).toBe(owner.toLowerCase());
+      expect(data.$encode.args.peer).toEqual({ $ref: { kind: 'step', stepId: 'impl' } });
+    }
+    expect(result.bookResolutions?.['1']).toEqual([
+      expect.objectContaining({ stepId: 'proxy', argPath: 'args.data.$encode.owner', entry: 'treasury', address }),
+    ]);
+  });
 });
