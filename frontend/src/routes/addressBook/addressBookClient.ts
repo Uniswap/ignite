@@ -2,6 +2,7 @@ import type { AddressBookEntry, AddressBookView } from '@ignite/api';
 import { ApiError } from '@ignite/api/client';
 import { apiClient } from '../../store/api/client';
 import { addressBookSourceKey } from '../deploy/addressBookEligibility';
+import { invalidateAddressBooks } from '../deploy/addressBookCache';
 
 type AddressBookApi = Pick<typeof apiClient, 'request'>;
 
@@ -50,5 +51,6 @@ async function putAddressBook(
           body: { ...body, repoPathOrUrl: book.source.repoPathOrUrl },
         });
   if (!('data' in response)) throw new Error(response.message);
+  void invalidateAddressBooks();
   return response.data;
 }

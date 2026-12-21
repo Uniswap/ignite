@@ -98,3 +98,17 @@ function resolveOnChains(
     })
   );
 }
+
+// Case-insensitive search over entry name and source label. The caller
+// decides whether to show the picker from the unfiltered list, so a search
+// with no matches keeps the search box visible.
+export function filterAddressBookChoices(
+  choices: AddressBookChoice[],
+  query: string
+): AddressBookChoice[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return choices;
+  return choices.filter((item) =>
+    `${item.entry.name} ${item.sourceLabel}`.toLowerCase().includes(needle)
+  );
+}

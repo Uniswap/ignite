@@ -1,7 +1,10 @@
 // @ts-expect-error Vitest is supplied by the repository test command via npx.
 import { describe, expect, it } from 'vitest';
 import type { AddressBookView } from '@ignite/api';
-import { addressBookPickerChoices } from '../addressBookEligibility';
+import {
+  addressBookPickerChoices,
+  filterAddressBookChoices,
+} from '../addressBookEligibility';
 
 const localOne = '0x1111111111111111111111111111111111111111' as const;
 const localTen = '0x1010101010101010101010101010101010101010' as const;
@@ -86,5 +89,24 @@ describe('address book picker eligibility', () => {
     const choice = addressBookPickerChoices([{ source: { kind: 'local' }, writable: true, bookHash: 'a'.repeat(64), entries: [{ name: 'future-owner', perChain: { '137': localOne } }] }], { selectedChainIds: [1, 10], maskedChainIds: [1, 10], contextualSourceKey: 'local', allowLink: true })[0];
     expect(choice?.canLink).toBe(true);
     expect(choice?.plainAddress).toBeUndefined();
+  });
+});
+
+describe('address book picker search', () => {
+  const choice = (name: string, sourceLabel: string) =>
+    ({ entry: { name }, sourceLabel }) as Parameters<typeof filterAddressBookChoices>[0][number];
+
+  // Review item: the query was lowercased but the haystack was not, so any
+  // uppercase source label never matched.
+  it('matches case-insensitively on both sides', () => {
+    const choices = [choice('treasury', 'Uniswap/contracts'), choice('owner', 'Local address book')];
+    expect(filterAddressBookChoices(choices, 'CONTRACTS').map((item) => item.entry.name)).toEqual(['treasury']);
+    expect(filterAddressBookChoices(choices, 'local').map((item) => item.entry.name)).toEqual(['owner']);
+  });
+
+  it('returns every choice for an empty query and none for a miss', () => {
+    const choices = [choice('treasury', 'Local address book')];
+    expect(filterAddressBookChoices(choices, '  ')).toHaveLength(1);
+    expect(filterAddressBookChoices(choices, 'nope')).toHaveLength(0);
   });
 });

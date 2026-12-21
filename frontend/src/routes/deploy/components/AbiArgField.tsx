@@ -1,18 +1,18 @@
 import { useEffect, useMemo, useState } from 'react';
 import { BookOpen } from 'lucide-react';
-import type { AddressBookView, BookPointer, ChainInfo } from '@ignite/api';
+import type { BookPointer, ChainInfo } from '@ignite/api';
 import Dropdown from '../../../components/Dropdown';
-import { apiClient } from '../../../store/api/client';
 import Switch from '../../../components/Switch';
 import ExplorerLookupSuffix, {
   type ExplorerLookupOption,
 } from '../../../components/ExplorerLookup';
 import PointerValue, { type PointerOption } from './PointerValue';
+import { shortSignerAddress, type SignerAddressOption } from '../signerDisplay';
 import {
-  shortSignerAddress,
-  type SignerAddressOption,
-} from '../signerDisplay';
-import { addressBookPickerChoices } from '../addressBookEligibility';
+  addressBookPickerChoices,
+  filterAddressBookChoices,
+} from '../addressBookEligibility';
+import { useAddressBooks } from '../addressBookCache';
 
 export interface AbiInput {
   name?: string;
@@ -124,18 +124,9 @@ function AddressBookAction({
   contextualBookSourceKey?: string;
   allowBookLink: boolean;
 }) {
-  const [books, setBooks] = useState<AddressBookView[]>([]);
+  const books = useAddressBooks();
   const [query, setQuery] = useState('');
-  useEffect(() => {
-    void apiClient
-      .request('getAddressBook', {})
-      .then((response) => {
-        if ('data' in response)
-          setBooks(response.data.books.filter((book) => book.entries));
-      })
-      .catch(() => undefined);
-  }, []);
-  const entries = useMemo(
+  const choices = useMemo(
     () =>
       addressBookPickerChoices(books, {
         selectedChainIds,
@@ -143,20 +134,23 @@ function AddressBookAction({
         maskedChainIds,
         contextualSourceKey: contextualBookSourceKey,
         allowLink: allowBookLink,
-      }).filter((item) =>
-        `${item.entry.name} ${item.sourceLabel}`.includes(query.toLowerCase())
-      ),
+      }),
     [
       allowBookLink,
       books,
       chainId,
       contextualBookSourceKey,
       maskedChainIds,
-      query,
       selectedChainIds,
     ]
   );
-  if (!entries.length) return null;
+  const entries = useMemo(
+    () => filterAddressBookChoices(choices, query),
+    [choices, query]
+  );
+  // Hide the picker only when no entry fits this field at all. A search with
+  // no matches must keep the dropdown (and its search box) open.
+  if (!choices.length) return null;
   return (
     <Dropdown
       anchor="right"
@@ -182,6 +176,11 @@ function AddressBookAction({
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
+          {!entries.length && (
+            <p className="text-xs text-muted px-2 py-1">
+              No entries match “{query}”.
+            </p>
+          )}
           {entries.map(
             ({
               book,
@@ -235,7 +234,6 @@ function AddressBookAction({
     </Dropdown>
   );
 }
-
 
 function validationMessage(type: string, value: string): string | undefined {
   if (!value) return undefined;
@@ -401,12 +399,32 @@ export default function AbiArgField({
               aria-invalid={Boolean(invalid)}
               onChange={(event) => onChange(event.target.value)}
             />
-            <AddressBookAction onPick={onChange} selectedChainIds={selectedChainIds} chainId={chainId} maskedChainIds={maskedChainIds} contextualBookSourceKey={contextualBookSourceKey} allowBookLink={allowBookLink} />
+            <AddressBookAction
+              onPick={onChange}
+              selectedChainIds={selectedChainIds}
+              chainId={chainId}
+              maskedChainIds={maskedChainIds}
+              contextualBookSourceKey={contextualBookSourceKey}
+              allowBookLink={allowBookLink}
+            />
             <ExplorerLookupSuffix address={literal} options={explorerOptions} />
           </div>
         )}
-        {book && <div className="flex items-center gap-2"><span className="chip chip-info">Book: {book.$book.name}</span><button type="button" className="btn btn-sm btn-secondary" onClick={() => onChange('')}>Clear</button></div>}
-        {invalid && !ref && !book && <span className="text-xs text-err">{invalid}</span>}
+        {book && (
+          <div className="flex items-center gap-2">
+            <span className="chip chip-info">Book: {book.$book.name}</span>
+            <button
+              type="button"
+              className="btn btn-sm btn-secondary"
+              onClick={() => onChange('')}
+            >
+              Clear
+            </button>
+          </div>
+        )}
+        {invalid && !ref && !book && (
+          <span className="text-xs text-err">{invalid}</span>
+        )}
       </div>
     );
   }
