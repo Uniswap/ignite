@@ -8,8 +8,14 @@ import AddressBookMergeDialog, {
   type AddressBookMergeConflict,
 } from './AddressBookMergeDialog';
 import { saveAddressBookWithCas } from './addressBookClient';
-
-const blankEntry = (): AddressBookEntry => ({ name: '' }) as AddressBookEntry;
+import { invalidateAddressBooks } from '../deploy/addressBookCache';
+import {
+  blankRow,
+  entriesFromRows,
+  rowsFromEntries,
+  updateRow,
+  type AddressBookRow,
+} from './addressBookRows';
 
 function sourceLabel(book: AddressBookView): string {
   return book.source.kind === 'local'
@@ -21,9 +27,7 @@ export default function AddressBookPage() {
   const [books, setBooks] = useState<AddressBookView[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
-  const [editing, setEditing] = useState<Record<string, AddressBookEntry[]>>(
-    {}
-  );
+  const [editing, setEditing] = useState<Record<string, AddressBookRow[]>>({});
   const [conflict, setConflict] = useState<AddressBookMergeConflict>();
 
   const load = async () => {
@@ -35,7 +39,7 @@ export default function AddressBookPage() {
       setEditing(
         Object.fromEntries(
           response.data.books.flatMap((book) =>
-            book.entries ? [[key(book), book.entries]] : []
+            book.entries ? [[key(book), rowsFromEntries(book.entries)]] : []
           )
         )
       );
@@ -51,7 +55,7 @@ export default function AddressBookPage() {
   }, []);
 
   const save = async (book: AddressBookView, force = false) => {
-    const entries = editing[key(book)] ?? [];
+    const entries = entriesFromRows(editing[key(book)] ?? []);
     try {
       if (force) {
         const body = { entries, force: true as const };
@@ -62,6 +66,7 @@ export default function AddressBookPage() {
                 body: { ...body, repoPathOrUrl: book.source.repoPathOrUrl },
               });
         if (!('data' in response)) throw new Error(response.message);
+        void invalidateAddressBooks();
       } else {
         await saveAddressBookWithCas(
           book,
@@ -81,11 +86,11 @@ export default function AddressBookPage() {
   const update = (
     book: AddressBookView,
     index: number,
-    patch: Partial<AddressBookEntry>
+    patch: Partial<AddressBookEntry> & { perChainText?: string }
   ) => {
-    const entries = [...(editing[key(book)] ?? [])];
-    entries[index] = { ...entries[index]!, ...patch };
-    setEditing({ ...editing, [key(book)]: entries });
+    const rows = [...(editing[key(book)] ?? [])];
+    rows[index] = updateRow(rows[index]!, patch);
+    setEditing({ ...editing, [key(book)]: rows });
   };
 
   return (
@@ -159,112 +164,99 @@ export default function AddressBookPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {(editing[key(book)] ?? []).map((entry, index) => (
-                    <tr
-                      key={`${entry.name}-${index}`}
-                      className="border-t border-white/10"
-                    >
-                      <td className="px-5 py-2">
-                        {book.writable ? (
-                          <input
-                            className="input-glass w-40"
-                            value={entry.name}
-                            onChange={(event) =>
-                              update(book, index, {
-                                name: event.target.value.toLowerCase(),
-                              })
-                            }
-                          />
-                        ) : (
-                          sanitizeDisplayText(entry.name)
-                        )}
-                      </td>
-                      <td className="px-3 py-2">
-                        {book.writable ? (
-                          <input
-                            className="input-glass mono-data w-80"
-                            value={entry.address ?? ''}
-                            onChange={(event) =>
-                              update(book, index, {
-                                address:
-                                  (event.target.value as Hex) || undefined,
-                              })
-                            }
-                          />
-                        ) : (
-                          <span className="mono-data">{entry.address}</span>
-                        )}
-                      </td>
-                      <td className="px-3 py-2">
-                        {book.writable ? (
-                          <input
-                            className="input-glass mono-data w-60"
-                            placeholder="1=0x..., 10=0x..."
-                            value={Object.entries(entry.perChain ?? {})
-                              .map(([chain, address]) => `${chain}=${address}`)
-                              .join(', ')}
-                            onChange={(event) =>
-                              update(book, index, {
-                                perChain: Object.fromEntries(
-                                  event.target.value
-                                    .split(',')
-                                    .map((part) => part.trim())
-                                    .filter(Boolean)
-                                    .map((part) => {
-                                      const [chain, address] = part.split('=');
-                                      return [
-                                        chain!.trim(),
-                                        address!.trim() as Hex,
-                                      ];
-                                    })
-                                ),
-                              })
-                            }
-                          />
-                        ) : (
-                          <span className="mono-data">
-                            {Object.entries(entry.perChain ?? {})
-                              .map(([chain, address]) => `${chain}: ${address}`)
-                              .join(', ')}
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-3 py-2">
-                        {book.writable ? (
-                          <input
-                            className="input-glass w-56"
-                            value={entry.note ?? ''}
-                            onChange={(event) =>
-                              update(book, index, {
-                                note: event.target.value || undefined,
-                              })
-                            }
-                          />
-                        ) : (
-                          sanitizeDisplayText(entry.note ?? '')
-                        )}
-                      </td>
-                      {book.writable && (
+                  {(editing[key(book)] ?? []).map(
+                    ({ rowId, entry, perChainText }, index) => (
+                      <tr key={rowId} className="border-t border-white/10">
                         <td className="px-5 py-2">
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-secondary"
-                            aria-label={`Delete ${entry.name}`}
-                            onClick={() =>
-                              setEditing({
-                                ...editing,
-                                [key(book)]: (editing[key(book)] ?? []).filter(
-                                  (_, item) => item !== index
-                                ),
-                              })
-                            }
-                          >
-                            <Trash2 size={14} />
-                          </button>
+                          {book.writable ? (
+                            <input
+                              className="input-glass w-40"
+                              value={entry.name}
+                              onChange={(event) =>
+                                update(book, index, {
+                                  name: event.target.value.toLowerCase(),
+                                })
+                              }
+                            />
+                          ) : (
+                            sanitizeDisplayText(entry.name)
+                          )}
                         </td>
-                      )}
-                    </tr>
-                  ))}
+                        <td className="px-3 py-2">
+                          {book.writable ? (
+                            <input
+                              className="input-glass mono-data w-80"
+                              value={entry.address ?? ''}
+                              onChange={(event) =>
+                                update(book, index, {
+                                  address:
+                                    (event.target.value as Hex) || undefined,
+                                })
+                              }
+                            />
+                          ) : (
+                            <span className="mono-data">{entry.address}</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2">
+                          {book.writable ? (
+                            <input
+                              className="input-glass mono-data w-60"
+                              placeholder="1=0x..., 10=0x..."
+                              value={perChainText}
+                              onChange={(event) =>
+                                update(book, index, {
+                                  perChainText: event.target.value,
+                                })
+                              }
+                            />
+                          ) : (
+                            <span className="mono-data">
+                              {Object.entries(entry.perChain ?? {})
+                                .map(
+                                  ([chain, address]) => `${chain}: ${address}`
+                                )
+                                .join(', ')}
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2">
+                          {book.writable ? (
+                            <input
+                              className="input-glass w-56"
+                              value={entry.note ?? ''}
+                              onChange={(event) =>
+                                update(book, index, {
+                                  note: event.target.value || undefined,
+                                })
+                              }
+                            />
+                          ) : (
+                            sanitizeDisplayText(entry.note ?? '')
+                          )}
+                        </td>
+                        {book.writable && (
+                          <td className="px-5 py-2">
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-secondary"
+                              aria-label={`Delete ${entry.name}`}
+                              onClick={() =>
+                                setEditing({
+                                  ...editing,
+                                  [key(book)]: (
+                                    editing[key(book)] ?? []
+                                  ).filter((_, item) => item !== index),
+                                })
+                              }
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    )
+                  )}
                 </tbody>
               </table>
               {book.writable && (
@@ -274,10 +266,7 @@ export default function AddressBookPage() {
                   onClick={() =>
                     setEditing({
                       ...editing,
-                      [key(book)]: [
-                        ...(editing[key(book)] ?? []),
-                        blankEntry(),
-                      ],
+                      [key(book)]: [...(editing[key(book)] ?? []), blankRow()],
                     })
                   }
                 >
