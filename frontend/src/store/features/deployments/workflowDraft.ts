@@ -29,6 +29,16 @@ export function workflowDocumentFromDraft(
           ? { acknowledgeDeployed: cloneJson(extras.acknowledged) }
           : {}),
       };
+    } else if (extras?.strategy.kind === 'create3') {
+      const { salt, saltPerChain } = extras.strategy;
+      strategy = {
+        kind: 'create3',
+        ...(salt ? { salt } : {}),
+        ...(saltPerChain ? { saltPerChain: cloneJson(saltPerChain) } : {}),
+        ...(extras.acknowledged
+          ? { acknowledgeDeployed: cloneJson(extras.acknowledged) }
+          : {}),
+      };
     } else if (extras?.strategy.kind === 'plugin') {
       strategy = {
         ...cloneJson(extras.strategy),
@@ -97,6 +107,7 @@ export function workflowRunRequestFromDraft(
   return {
     repoPathOrUrl: draft.workflowRef.repoPathOrUrl,
     name: draft.workflowRef.name,
+    ...(draft.workflowRef.local ? { local: true as const } : {}),
     hooks,
     resolutions: draft.externalResolutions ?? [],
     ...(draft.acknowledgeArtifactDrift

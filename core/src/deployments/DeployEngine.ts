@@ -11,7 +11,7 @@ import type {
   WorkflowDocument,
   WorkflowRunBinding,
 } from '@ignite/api';
-import { allowedActions, CREATE2_PROXY_ADDRESS } from '@ignite/api';
+import { allowedActions, CREATE2_PROXY_ADDRESS, CREATEX_ADDRESS } from '@ignite/api';
 import { RpcProviderService } from '../chains/RpcProviderService.js';
 import { RpcStore } from '../chains/RpcStore.js';
 import { ChainRegistry } from '../chains/ChainRegistry.js';
@@ -40,7 +40,8 @@ import {
 } from './resolver.js';
 import { ackIsFresh, buildInitcode, buildRuntimeCode, predictPlanAddresses } from './schedule.js';
 import { create2Calldata, effectiveSalt, initcodeHashOf, predictCreate2Address } from './create2.js';
-import { decomposeCreationCalldata } from './create2.js';
+import { create3Calldata, predictPlanCreate3Address } from './create3.js';
+import { creationLayout, decomposeCreationCalldata } from './create2.js';
 import { linkBytecode } from './linking.js';
 import { RunStore } from './RunStore.js';
 import { runStatus } from './runStatus.js';
@@ -103,7 +104,7 @@ export interface DeployEngineDeps {
   validate: (
     plan: DeploymentPlan,
     rpc: RpcSelection,
-    deps?: { profileId?: string; explorerSelection?: Record<string, string[]>; workflow?: { document: WorkflowDocument; binding: WorkflowRunBinding } }
+    deps?: { profileId?: string; launch?: boolean; explorerSelection?: Record<string, string[]>; workflow?: { document: WorkflowDocument; binding: WorkflowRunBinding } }
   ) => ReturnType<typeof validatePlan>;
   writeArtifact: (run: RunRecord) => Promise<unknown>;
   getReceipt: (url: string, hash: Hex) => Promise<Receipt | undefined>;
@@ -236,6 +237,7 @@ export class DeployEngine {
     idempotencyKey: string;
     workflow?: WorkflowRunBinding;
     workflowDocument?: WorkflowDocument;
+    expectedBookHash?: Record<string, string>;
   }): Promise<RunRecord> {
     return this.queued(this.launches, args.profileId, async () => {
       const existing = await this.deps.runStore.findByIdempotencyKey(
@@ -245,9 +247,14 @@ export class DeployEngine {
       if (existing) return existing;
       const validated = await this.deps.validate(args.plan, args.rpcSelection, {
         profileId: args.profileId,
+        launch: true,
         explorerSelection: args.explorerSelection,
         ...(args.workflow && args.workflowDocument ? { workflow: { binding: args.workflow, document: args.workflowDocument } } : {}),
       });
+      for (const [source, currentHash] of Object.entries(validated.bookHashes ?? {})) {
+        if (args.expectedBookHash?.[source] !== currentHash)
+          throw new IgniteError('Address book changed since review', 'BOOK_OUT_OF_SYNC', { source, expected: args.expectedBookHash?.[source], actual: currentHash });
+      }
       if (
         Object.values(validated.report.chains).some((checklist) =>
           Object.values(checklist).some((item) => item.blocking && !item.ok)
@@ -267,7 +274,7 @@ export class DeployEngine {
         idempotencyKey: args.idempotencyKey,
         createdAt: now,
         updatedAt: now,
-        plan: globalThis.structuredClone(args.plan),
+        plan: globalThis.structuredClone(validated.resolvedPlan ?? args.plan),
         inputs: validated.frozen,
         ...(Object.keys(validated.contractTypes ?? {}).length ? { contractTypes: globalThis.structuredClone(validated.contractTypes) } : {}),
         rpcSelection: validated.rpcBindings,
@@ -276,6 +283,7 @@ export class DeployEngine {
           : {}),
         validation: validated.report,
         ...(args.workflow ? { workflow: globalThis.structuredClone(args.workflow) } : {}),
+        ...(validated.bookResolutions ? { bookResolutions: globalThis.structuredClone(validated.bookResolutions) } : {}),
         ...(Object.keys(validated.report.chains).length
           ? { simulationTiers: Object.fromEntries(Object.entries(validated.report.chains).flatMap(([key, checklist]) => {
               const tier = (checklist.simulation?.details as { tier?: 'simulateV1' | 'fork' | 'estimate' } | undefined)?.tier;
@@ -284,9 +292,9 @@ export class DeployEngine {
           : {}),
         status: 'running',
         lanes: Object.fromEntries(
-          args.plan.chains.map((chainId) => [
+          (validated.resolvedPlan ?? args.plan).chains.map((chainId) => [
             String(chainId),
-            makeLane(chainId, args.plan, validated.predicted?.[String(chainId)]),
+            makeLane(chainId, validated.resolvedPlan ?? args.plan, validated.predicted?.[String(chainId)]),
           ])
         ),
       };
@@ -394,6 +402,8 @@ export class DeployEngine {
         const predicted = lane.steps[lane.pause.stepIndex].predictedAddress;
         if (pausedStep?.kind !== 'deploy' || !predicted)
           throw new IgniteError('Only a deterministic deployment can be accepted', ErrorCodes.ILLEGAL_RESOLVE);
+        if (pausedStep.strategy?.kind === 'create3')
+          throw new IgniteError('Code at a CREATE3 address cannot be confirmed as this deployment; use a different salt', ErrorCodes.ILLEGAL_RESOLVE);
         const code = await this.deps.getCode((await this.rpcFor(run, chainId)).url, predicted);
         if (!code || code === '0x') {
           await this.mutate(profileId, runId, (current) => {
@@ -849,6 +859,9 @@ export class DeployEngine {
   async get(profileId: string, runId: string): Promise<RunRecord | undefined> {
     return this.deps.runStore.get(profileId, runId);
   }
+  async findByIdempotencyKey(profileId: string, idempotencyKey: string): Promise<RunRecord | undefined> {
+    return this.deps.runStore.findByIdempotencyKey(profileId, idempotencyKey);
+  }
   async list(profileId: string): Promise<{
     runs: import('@ignite/api').RunSummary[];
     unreadable: string[];
@@ -858,7 +871,7 @@ export class DeployEngine {
   async validatePlan(
     plan: DeploymentPlan,
     rpc: RpcSelection,
-    opts?: { profileId?: string; explorerSelection?: Record<string, string[]>; workflow?: { document: WorkflowDocument; binding: WorkflowRunBinding } }
+    opts?: { profileId?: string; launch?: boolean; explorerSelection?: Record<string, string[]>; workflow?: { document: WorkflowDocument; binding: WorkflowRunBinding } }
   ) {
     return this.deps.validate(plan, rpc, opts);
   }
@@ -1152,10 +1165,16 @@ export class DeployEngine {
               predictedAddress = prepared.predictedAddress; salt = prepared.salt; jit = { predictedAddress, salt, notes: prepared.notes };
             } else {
               salt = effectiveSalt(strategy, chainId);
-              if (!salt) throw new Error(`Create2 step ${step.id} has no salt`);
-              predictedAddress = predictCreate2Address(salt, initcodeHashOf(initcode)); jit = { predictedAddress, salt, notes: [] };
+              if (!salt) throw new Error(`${strategy.kind === 'create3' ? 'Create3' : 'Create2'} step ${step.id} has no salt`);
+              predictedAddress = strategy.kind === 'create3'
+                ? predictPlanCreate3Address(step.id, salt as `0x${string}`, signer.address as Hex, chainId)
+                : predictCreate2Address(salt, initcodeHashOf(initcode));
+              jit = { predictedAddress, salt, notes: [] };
             }
-          } catch (error) { throw coded('estimation', error instanceof Error ? error.message : String(error)); }
+          } catch (error) {
+            if ((error as { code?: string }).code === 'CREATE3_SALT_SENDER_MISMATCH') throw coded('signer-mismatch', (error as Error).message);
+            throw coded('estimation', error instanceof Error ? error.message : String(error));
+          }
         }
         if (!predictedAddress) throw coded('pointer-unresolved', `Create2 step ${step.id} has no predicted address`);
         if (!dynamic) {
@@ -1190,11 +1209,24 @@ export class DeployEngine {
               }, chainId);
               return;
             }
-            throw coded('create2-collision', `Code already exists at predicted address ${predictedAddress}`);
+            throw coded(strategy.kind === 'create3' ? 'create3-collision' : 'create2-collision', `Code already exists at predicted address ${predictedAddress}`);
           }
         }
-        to = CREATE2_PROXY_ADDRESS;
-        data = create2Calldata((jit?.salt ?? strategy.saltPerChain?.[String(chainId)] ?? strategy.salt)!, initcode);
+        const deploySalt = (jit?.salt ?? strategy.saltPerChain?.[String(chainId)] ?? strategy.salt)!;
+        if (strategy.kind === 'create3') {
+          // The guarded salt depends on msg.sender, so the address committed at
+          // review only holds if this signer sends the transaction.
+          let signerAddress: Hex;
+          try { signerAddress = predictPlanCreate3Address(step.id, deploySalt, signer.address as Hex, chainId); }
+          catch (error) { throw coded('signer-mismatch', error instanceof Error ? error.message : String(error)); }
+          if (signerAddress.toLowerCase() !== predictedAddress.toLowerCase())
+            throw coded('signer-mismatch', `Create3 step ${step.id} predicts ${predictedAddress} for a different signer`);
+          to = CREATEX_ADDRESS;
+          data = create3Calldata(deploySalt, initcode);
+        } else {
+          to = CREATE2_PROXY_ADDRESS;
+          data = create2Calldata(deploySalt, initcode);
+        }
       }
     }
     const gas = mergeGas(step, chainId);
@@ -1257,7 +1289,7 @@ export class DeployEngine {
           }, chainId);
           return;
         }
-        throw coded('create2-collision', `Code already exists at predicted address ${jit.predictedAddress}`);
+        throw coded(step.kind === 'deploy' && step.strategy?.kind === 'create3' ? 'create3-collision' : 'create2-collision', `Code already exists at predicted address ${jit.predictedAddress}`);
       }
     }
     const chain = await this.deps.chainMetadata(chainId);
@@ -1483,7 +1515,7 @@ export class DeployEngine {
     const linkedCreationCode = input.creationCodeLinkReferences
       ? linkBytecode(input.creationBytecode, input.creationCodeLinkReferences, attempt.expected.libraries ?? {})
       : input.creationBytecode as Hex;
-    const strategy = planStep.strategy?.kind === 'create' || !planStep.strategy ? 'create' : 'create2';
+    const strategy = creationLayout(planStep.strategy);
     const decomposition = decomposeCreationCalldata(data, linkedCreationCode, strategy);
     if (!decomposition) {
       getLogger().warn(`verification enqueue skipped for ${hash}: creation calldata does not match frozen linked bytecode`);

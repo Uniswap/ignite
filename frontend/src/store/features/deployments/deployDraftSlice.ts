@@ -252,11 +252,12 @@ const deployDraftSlice = createSlice({
       action: PayloadAction<{
         repoPathOrUrl: string;
         name: string;
+        local?: true;
         docHash: string;
         document: WorkflowDocument;
       }>
     ) {
-      const { repoPathOrUrl, name, docHash, document } = action.payload;
+      const { repoPathOrUrl, name, docHash, document, local } = action.payload;
       const deployExtras: DeployDraftState['deployExtras'] = {};
       const steps: DraftStep[] = document.steps.map((step) => {
         if (step.kind === 'call')
@@ -319,7 +320,7 @@ const deployDraftSlice = createSlice({
         chains: [],
         steps,
         deployExtras,
-        workflowRef: { repoPathOrUrl, name, baseDocHash: docHash, docHash },
+        workflowRef: { repoPathOrUrl, name, ...(local ? { local: true as const } : {}), baseDocHash: docHash, docHash },
         workflowDocument: cloneJson(document),
         workflowSources: cloneJson(document.sources),
         workflowIncludedStepIds: Object.fromEntries(
@@ -552,7 +553,7 @@ const deployDraftSlice = createSlice({
         }
       }
       for (const extras of Object.values(state.deployExtras)) {
-        if (extras.strategy.kind === 'create2')
+        if (extras.strategy.kind === 'create2' || extras.strategy.kind === 'create3')
           delete extras.strategy.saltPerChain?.[key];
         delete extras.librariesPerChain?.[key];
       }
@@ -826,7 +827,7 @@ const deployDraftSlice = createSlice({
     },
     setSalt(state, action: PayloadAction<{ stepId: string; salt?: Hex32 }>) {
       const extras = extrasFor(state, action.payload.stepId);
-      if (!extras || extras.strategy.kind !== 'create2') return;
+      if (!extras || (extras.strategy.kind !== 'create2' && extras.strategy.kind !== 'create3')) return;
       extras.strategy.salt = action.payload.salt;
       invalidatePredictions(state, action.payload.stepId);
     },
@@ -835,7 +836,7 @@ const deployDraftSlice = createSlice({
       action: PayloadAction<{ stepId: string; chainId: number; salt?: Hex32 }>
     ) {
       const extras = extrasFor(state, action.payload.stepId);
-      if (!extras || extras.strategy.kind !== 'create2') return;
+      if (!extras || (extras.strategy.kind !== 'create2' && extras.strategy.kind !== 'create3')) return;
       const key = String(action.payload.chainId);
       if (action.payload.salt === undefined) {
         delete extras.strategy.saltPerChain?.[key];
@@ -846,6 +847,17 @@ const deployDraftSlice = createSlice({
         extras.strategy.saltPerChain[key] = action.payload.salt;
       }
       invalidatePredictions(state, action.payload.stepId);
+    },
+    setCreate3Options(
+      state,
+      action: PayloadAction<{
+        stepId: string;
+        options: Partial<Pick<Extract<DraftDeployExtras['strategy'], { kind: 'create3' }>, 'saltSource' | 'prefix' | 'protection'>>;
+      }>
+    ) {
+      const extras = extrasFor(state, action.payload.stepId);
+      if (!extras || extras.strategy.kind !== 'create3') return;
+      Object.assign(extras.strategy, action.payload.options);
     },
     setLibraries(
       state,
@@ -1001,6 +1013,7 @@ export const {
   setLibrariesPerChain,
   setPluginParams,
   storePrepared,
+  setCreate3Options,
   acknowledgeDeployed,
   setStepSigner,
   setName,

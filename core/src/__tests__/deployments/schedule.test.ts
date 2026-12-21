@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { DeploymentPlan, FrozenInputs } from '@ignite/api';
 import { getContractAddress, toFunctionSelector } from 'viem';
-import { CREATE2_PROXY_ADDRESS } from '@ignite/api';
-import { buildRuntimeCode, buildSchedule, computeCreateAddresses } from '../../deployments/schedule.js';
+import { CREATE2_PROXY_ADDRESS, CREATEX_ADDRESS } from '@ignite/api';
+import { buildRuntimeCode, buildSchedule, computeCreateAddresses, predictPlanAddresses } from '../../deployments/schedule.js';
+import { create3Calldata } from '../../deployments/create3.js';
 
 const from = '0x0000000000000000000000000000000000000001' as const;
 const plan: DeploymentPlan = { schemaVersion: 1, contracts: [{ id: 'c', repoPathOrUrl: '/repo', frameworkId: 'f', artifactPath: 'x', contractName: 'C', sourcePath: 'C.sol' }], chains: [1], signers: { global: { pluginId: 'p', accountId: 'a', address: from } }, steps: [{ id: 'create', kind: 'deploy', contractId: 'c' }] };
@@ -62,6 +63,20 @@ describe('execution schedule', () => {
     const [entry] = buildSchedule(c2plan, frozen, 1, { signers: new Map([['create', from]]) });
     expect(entry).toMatchObject({ kind: 'tx', to: CREATE2_PROXY_ADDRESS });
     expect(entry.predictedAddress).toMatch(/^0x[0-9a-f]{40}$/i);
+  });
+
+  it('create3 tx entries call CreateX deployCreate3 and predict from the signer', () => {
+    const signer = '0x2179a60856E37dfeAacA0ab043B931fE224b27B6' as const;
+    const salt = '0x2179a60856e37dfeaaca0ab043b931fe224b27b6008dcec3df9aa80101000000' as const;
+    const c3plan: DeploymentPlan = { ...plan, signers: { global: { pluginId: 'p', accountId: 'a', address: signer } }, steps: [{ id: 'create', kind: 'deploy', contractId: 'c', strategy: { kind: 'create3', salt } }] };
+    const [entry] = buildSchedule(c3plan, frozen, 43114, { signers: new Map([['create', signer]]) });
+    expect(entry).toMatchObject({ kind: 'tx', to: CREATEX_ADDRESS, data: create3Calldata(salt, '0x6000'), predictedAddress: '0x00000000658BB5363E5Fba7cA0b86AF6557B50cB' });
+  });
+
+  it('create3 predictions reject a sender-bound salt for a different signer', () => {
+    const salt = '0x2179a60856e37dfeaaca0ab043b931fe224b27b6008dcec3df9aa80101000000' as const;
+    const c3plan: DeploymentPlan = { ...plan, steps: [{ id: 'create', kind: 'deploy', contractId: 'c', strategy: { kind: 'create3', salt } }] };
+    expect(() => predictPlanAddresses(c3plan, frozen, 1)).toThrow(expect.objectContaining({ code: 'CREATE3_SALT_SENDER_MISMATCH' }));
   });
 
   it('builds runtime code per chain without leaking creation-only library bindings', () => {
