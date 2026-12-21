@@ -136,3 +136,27 @@ describe('AddressBookService invalid repo isolation', () => {
     expect(calls).toContain('lock:profile-one:active-profile-two');
   });
 });
+
+describe('AddressBookService contextual book for local workflows', () => {
+  // Local workflows carry a sentinel repo path; their contextual book is the
+  // profile-local one and must not be looked up as a registered repo.
+  it('returns the local book for a local workflow binding without touching repos', async () => {
+    const localHash = hashAddressBookRaw('');
+    const service = new AddressBookService({
+      local: {
+        read: async () => ({ file: { schemaVersion: 1, entries: [{ name: 'owner', address: '0x1111111111111111111111111111111111111111' }] }, raw: '', bookHash: localHash }),
+        rawBytes: async () => Buffer.alloc(0),
+        write: async () => ({ entries: [], bookHash: localHash }),
+      },
+      registry: { list: async () => { throw new Error('registry must not be read for a local workflow'); } },
+      repos: {
+        getFile: async () => { throw new Error('repo must not be read for a local workflow'); },
+        isWritableWorkspace: () => false,
+        withWorkflowWriteLock: async () => { throw new Error('not used'); },
+      },
+    } as never);
+    const book = await service.contextual('p1', { repoPathOrUrl: '\0local-workflows', local: true });
+    expect(book).toMatchObject({ source: 'local', sourceKey: 'local', bookHash: localHash });
+    expect(book.file.entries.map((entry) => entry.name)).toEqual(['owner']);
+  });
+});

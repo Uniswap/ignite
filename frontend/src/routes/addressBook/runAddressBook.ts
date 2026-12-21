@@ -39,11 +39,19 @@ export function addressBookCandidatesFromRun(
     const base = slugAddressBookName(names.get(step.contractId) ?? step.id);
     const name = uniqueName(base, used);
     used.add(name);
-    const entry: AddressBookEntry = addresses.every(
-      (address) => address.toLowerCase() === addresses[0]!.toLowerCase()
-    )
-      ? { name, address: addresses[0] }
-      : { name, perChain: resolutions };
+    // A global entry resolves on every chain, including chains this run never
+    // reached. Only collapse when every plan chain confirmed the same address;
+    // a single-chain or partial run of a nonce-based deploy stays per chain.
+    const coversAllChains = run.plan.chains.every((chainId) =>
+      Object.prototype.hasOwnProperty.call(resolutions, String(chainId))
+    );
+    const entry: AddressBookEntry =
+      coversAllChains &&
+      addresses.every(
+        (address) => address.toLowerCase() === addresses[0]!.toLowerCase()
+      )
+        ? { name, address: addresses[0] }
+        : { name, perChain: resolutions };
     return [{ stepId: step.id, name, entry, resolutions }];
   });
 }

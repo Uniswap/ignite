@@ -107,4 +107,32 @@ describe('run address book generation', () => {
     expect(runSaveRenameValid('one', 'release-owner', current, candidates, choices)).toBe(false);
     expect(runSaveRenameValid('one', 'release-owner-2', current, candidates, choices)).toBe(true);
   });
+
+  // Review item: a single-chain or partial run used to collapse to a global
+  // entry, which then resolved to that address on chains never deployed to.
+  it('keeps partial-run addresses per chain instead of collapsing to global', () => {
+    const one = '0x1111111111111111111111111111111111111111' as const;
+    const run = {
+      plan: {
+        chains: [1, 10],
+        contracts: [{ id: 'a', contractName: 'Vault' }],
+        steps: [{ id: 'deploy-a', kind: 'deploy', contractId: 'a' }],
+      },
+      lanes: {
+        '1': { steps: [{ stepId: 'deploy-a', status: 'confirmed', address: one, attempts: [] }] },
+        '10': { steps: [{ stepId: 'deploy-a', status: 'failed', attempts: [] }] },
+      },
+    } as unknown as RunRecord;
+    expect(addressBookCandidatesFromRun(run)[0]?.entry).toEqual({ name: 'vault', perChain: { '1': one } });
+  });
+
+  it('still collapses to global when every plan chain confirmed the same address', () => {
+    const one = '0x1111111111111111111111111111111111111111' as const;
+    const confirmed = { steps: [{ stepId: 'deploy-a', status: 'confirmed', address: one, attempts: [] }] };
+    const run = {
+      plan: { chains: [1, 10], contracts: [{ id: 'a', contractName: 'Vault' }], steps: [{ id: 'deploy-a', kind: 'deploy', contractId: 'a' }] },
+      lanes: { '1': confirmed, '10': confirmed },
+    } as unknown as RunRecord;
+    expect(addressBookCandidatesFromRun(run)[0]?.entry).toEqual({ name: 'vault', address: one });
+  });
 });

@@ -8,6 +8,7 @@ import {
   type WorkflowPromotionBookChoice,
   type WorkflowPromoteData,
   type WorkflowPromoteRequest,
+  type WorkflowPromotionBinding,
   type WorkflowPromotionTarget,
 } from '@ignite/api';
 import { ApiError } from '@ignite/api/client';
@@ -20,12 +21,57 @@ import ConfirmDialog from './ConfirmDialog';
 import { getRepoName } from '../utils/repo';
 import { decodeUrlEncodingForDisplay } from '../utils/displayText';
 
-type PromotionInput = { plan: DeploymentPlan } | { runId: string } | { source: { kind: 'local'; name: string } };
+type PromotionInput =
+  | { plan: DeploymentPlan; workflow?: WorkflowPromotionBinding }
+  | { runId: string }
+  | { source: { kind: 'local'; name: string } };
 
 export const promotionNameValid = (name: string) =>
   WorkflowNamePattern.test(name);
-export function promotionEntryAddresses(entry: AddressBookEntry): Array<{ chainId: string; address: string }> {
-  return [...(entry.address ? [{ chainId: 'global', address: entry.address }] : []), ...Object.entries(entry.perChain ?? {}).map(([chainId, address]) => ({ chainId, address }))];
+// Client-side check for "copy under a new name", so bad names fail inline
+// instead of round-tripping as 422s. Returns a message, or undefined if valid.
+export function promotionRenameError(
+  entryName: string,
+  newName: string,
+  referencedEntries: Array<{ name: string; targetEntry?: AddressBookEntry }>,
+  choices: Record<string, WorkflowPromotionBookChoice>
+): string | undefined {
+  if (!newName) return 'Enter a name.';
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(newName))
+    return 'Use lowercase letters, digits and dashes (max 64), starting with a letter or digit.';
+  const repoNames = new Set(
+    referencedEntries.flatMap((entry) =>
+      entry.targetEntry ? [entry.targetEntry.name] : []
+    )
+  );
+  if (repoNames.has(newName))
+    return `The repo book already has an entry named ${newName}.`;
+  if (
+    referencedEntries.some(
+      (entry) => entry.name === newName && !entry.targetEntry
+    )
+  )
+    return `${newName} is already being copied into the repo book.`;
+  const clash = Object.entries(choices).some(
+    ([name, choice]) =>
+      name !== entryName &&
+      choice.action === 'copy-under-new-name' &&
+      choice.name === newName
+  );
+  if (clash) return `Another entry is already being renamed to ${newName}.`;
+  return undefined;
+}
+
+export function promotionEntryAddresses(
+  entry: AddressBookEntry
+): Array<{ chainId: string; address: string }> {
+  return [
+    ...(entry.address ? [{ chainId: 'global', address: entry.address }] : []),
+    ...Object.entries(entry.perChain ?? {}).map(([chainId, address]) => ({
+      chainId,
+      address,
+    })),
+  ];
 }
 
 export function promotionPreviewRequest(
@@ -129,9 +175,20 @@ export default function PromoteWorkflowDialog({
         source.error ||
         (source.tagChoices.length > 1 && !tagChoices[source.sourceId])
     ) ||
-    preview.referencedEntries.some(
-      (entry) => entry.conflict && !bookChoices[entry.name]
-    );
+    preview.referencedEntries.some((entry) => {
+      const choice = bookChoices[entry.name];
+      if (!entry.conflict) return false;
+      if (!choice) return true;
+      return (
+        choice.action === 'copy-under-new-name' &&
+        promotionRenameError(
+          entry.name,
+          choice.name,
+          preview.referencedEntries,
+          bookChoices
+        ) !== undefined
+      );
+    });
 
   const requestPreview = async () => {
     if (!target) return;
@@ -171,25 +228,23 @@ export default function PromoteWorkflowDialog({
     setError(undefined);
     try {
       const response = await apiClient.request('promoteWorkflow', {
-        body: promotionApplyRequest(
-          target,
-          input,
-          preview.previewId,
-          {
-            hooks,
-            tagChoiceBySourceId: tagChoices,
-            bookChoices,
-            overwrite,
-            adopt,
-          }
-        ),
+        body: promotionApplyRequest(target, input, preview.previewId, {
+          hooks,
+          tagChoiceBySourceId: tagChoices,
+          bookChoices,
+          overwrite,
+          adopt,
+        }),
       });
       if (!('data' in response) || response.data.mode !== 'apply')
         throw new Error('Invalid promotion apply response');
       dispatch(
         triggerToast({
           title: 'Workflow saved',
-          description: target.kind === 'local' ? `${name}.json was saved locally.` : `${name}.json was written to ${getRepoName(target.repoPathOrUrl)}.`,
+          description:
+            target.kind === 'local'
+              ? `${name}.json was saved locally.`
+              : `${name}.json was written to ${getRepoName(target.repoPathOrUrl)}.`,
           variant: 'success',
         })
       );
@@ -256,8 +311,26 @@ export default function PromoteWorkflowDialog({
               <div className="grid gap-1">
                 <span className="eyebrow">Save location</span>
                 <div className="flex gap-2">
-                  <button type="button" className={`btn ${targetKind === 'repo' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => { setTargetKind('repo'); resetPreview(); }}>Repository</button>
-                  <button type="button" className={`btn ${targetKind === 'local' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => { setTargetKind('local'); resetPreview(); }}>Local</button>
+                  <button
+                    type="button"
+                    className={`btn ${targetKind === 'repo' ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => {
+                      setTargetKind('repo');
+                      resetPreview();
+                    }}
+                  >
+                    Repository
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn ${targetKind === 'local' ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => {
+                      setTargetKind('local');
+                      resetPreview();
+                    }}
+                  >
+                    Local
+                  </button>
                 </div>
               </div>
               {targetKind === 'repo' && (
@@ -423,8 +496,48 @@ export default function PromoteWorkflowDialog({
                                   </div>
                                 )
                               )}
-                              {entry.promotedUses?.map((use) => <div key={`${use.stepId}:${use.argPath}`} className="grid gap-1 text-xs"><span className="mono-data">{use.stepId} {use.argPath}</span>{Object.entries(use.chains).map(([chainId, behavior]) => <span key={chainId} className="mono-data text-muted">Chain {chainId}: {behavior.behavior === 'pointer' ? 'book pointer' : 'kept literal'} {behavior.address}</span>)}</div>)}
-                              {entry.targetEntry && <div className="grid gap-1 text-xs"><span>Repo target addresses:</span>{promotionEntryAddresses(entry.targetEntry).map(({ chainId, address }) => <span key={chainId} className="mono-data text-muted">{chainId === 'global' ? 'Global' : `Chain ${chainId}`}: {address}</span>)}</div>}
+                              {entry.promotedUses?.map((use) => (
+                                <div
+                                  key={`${use.stepId}:${use.argPath}`}
+                                  className="grid gap-1 text-xs"
+                                >
+                                  <span className="mono-data">
+                                    {use.stepId} {use.argPath}
+                                  </span>
+                                  {Object.entries(use.chains).map(
+                                    ([chainId, behavior]) => (
+                                      <span
+                                        key={chainId}
+                                        className="mono-data text-muted"
+                                      >
+                                        Chain {chainId}:{' '}
+                                        {behavior.behavior === 'pointer'
+                                          ? 'book pointer'
+                                          : 'kept literal'}{' '}
+                                        {behavior.address}
+                                      </span>
+                                    )
+                                  )}
+                                </div>
+                              ))}
+                              {entry.targetEntry && (
+                                <div className="grid gap-1 text-xs">
+                                  <span>Repo target addresses:</span>
+                                  {promotionEntryAddresses(
+                                    entry.targetEntry
+                                  ).map(({ chainId, address }) => (
+                                    <span
+                                      key={chainId}
+                                      className="mono-data text-muted"
+                                    >
+                                      {chainId === 'global'
+                                        ? 'Global'
+                                        : `Chain ${chainId}`}
+                                      : {address}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
                               {entry.conflict && (
                                 <div className="grid gap-2">
                                   <label className="flex items-start gap-2 text-sm">
@@ -441,7 +554,8 @@ export default function PromoteWorkflowDialog({
                                     />
                                     <span>
                                       Keep the repo entry. The promoted pointer
-                                      will retarget to the repo address shown above.
+                                      will retarget to the repo address shown
+                                      above.
                                     </span>
                                   </label>
                                   <label className="flex items-start gap-2 text-sm">
@@ -466,22 +580,41 @@ export default function PromoteWorkflowDialog({
                                       pointer.
                                     </span>
                                   </label>
-                                  {choice?.action === 'copy-under-new-name' && (
-                                    <input
-                                      className="input-glass mono-data"
-                                      aria-label={`New name for ${entry.name}`}
-                                      value={choice.name}
-                                      onChange={(event) =>
-                                        setBookChoices((current) => ({
-                                          ...current,
-                                          [entry.name]: {
-                                            action: 'copy-under-new-name',
-                                            name: event.target.value.toLowerCase(),
-                                          },
-                                        }))
-                                      }
-                                    />
-                                  )}
+                                  {choice?.action === 'copy-under-new-name' &&
+                                    (() => {
+                                      const renameError = promotionRenameError(
+                                        entry.name,
+                                        choice.name,
+                                        preview.referencedEntries,
+                                        bookChoices
+                                      );
+                                      return (
+                                        <div className="grid gap-1">
+                                          <input
+                                            className="input-glass mono-data"
+                                            aria-label={`New name for ${entry.name}`}
+                                            value={choice.name}
+                                            onChange={(event) =>
+                                              setBookChoices((current) => ({
+                                                ...current,
+                                                [entry.name]: {
+                                                  action: 'copy-under-new-name',
+                                                  name: event.target.value.toLowerCase(),
+                                                },
+                                              }))
+                                            }
+                                            aria-invalid={
+                                              renameError ? true : undefined
+                                            }
+                                          />
+                                          {renameError && (
+                                            <p className="text-xs text-err">
+                                              {renameError}
+                                            </p>
+                                          )}
+                                        </div>
+                                      );
+                                    })()}
                                 </div>
                               )}
                             </div>

@@ -60,8 +60,10 @@ export class AddressBookService {
     return books;
   }
 
-  async contextual(profileId: string, workflow?: Pick<WorkflowRunBinding, 'repoPathOrUrl'>): Promise<ContextualBook> {
-    if (!workflow) {
+  async contextual(profileId: string, workflow?: Pick<WorkflowRunBinding, 'repoPathOrUrl' | 'local'>): Promise<ContextualBook> {
+    // Local workflows live in the profile, so their contextual book is the
+    // profile-local one, not a repo book at their sentinel path.
+    if (!workflow || workflow.local) {
       const local = await this.deps.local.read(profileId);
       return {
         source: 'local',

@@ -537,7 +537,10 @@ function referencesFromRun(run: RunRecord, targetEntries: AddressBookEntry[]): P
   }
   return [...grouped.entries()].filter(([, item]) => Object.keys(item.resolutions).length > 0).map(([name, item]) => {
     const addresses = Object.values(item.resolutions);
-    const entry: AddressBookEntry = addresses.every((address) => address.toLowerCase() === addresses[0]?.toLowerCase()) ? { name, address: addresses[0]! } : { name, perChain: { ...item.resolutions } };
+    // Same rule as saving run addresses: only a value resolved on every plan
+    // chain may become a global entry.
+    const coversAllChains = run.plan.chains.every((chainId) => Object.prototype.hasOwnProperty.call(item.resolutions, String(chainId)));
+    const entry: AddressBookEntry = coversAllChains && addresses.every((address) => address.toLowerCase() === addresses[0]?.toLowerCase()) ? { name, address: addresses[0]! } : { name, perChain: { ...item.resolutions } };
     return promotionBookPreview(entry, item.resolutions, item.source, item.bookHash, targetEntries, item.promotedUses);
   });
 }

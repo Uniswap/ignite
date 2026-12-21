@@ -6,6 +6,7 @@ import {
   promotionApplyRequest,
   promotionNameValid,
   promotionPreviewRequest,
+  promotionRenameError,
 } from '../PromoteWorkflowDialog';
 
 const plan = {
@@ -67,5 +68,35 @@ describe('workflow promotion request builders', () => {
     expect(promotionPreviewRequest({ kind: 'local', name: 'release' }, { plan })).toMatchObject({
       target: { kind: 'local', name: 'release' },
     });
+  });
+});
+
+describe('promotion rename validation', () => {
+  const referenced = [
+    { name: 'owner', targetEntry: { name: 'owner', address: '0x1111111111111111111111111111111111111111' as const } },
+    { name: 'treasury', targetEntry: { name: 'treasury', address: '0x2222222222222222222222222222222222222222' as const } },
+    { name: 'fresh' },
+  ];
+
+  // Review item: copy-under-new-name had no client-side check, so empty,
+  // invalid and colliding names all round-tripped as 422s.
+  it('rejects empty and malformed names', () => {
+    expect(promotionRenameError('owner', '', referenced, {})).toMatch(/Enter a name/);
+    expect(promotionRenameError('owner', 'Bad Name', referenced, {})).toMatch(/lowercase/);
+    expect(promotionRenameError('owner', '-lead', referenced, {})).toMatch(/lowercase/);
+  });
+
+  it('rejects names that collide with the repo book or another copy', () => {
+    expect(promotionRenameError('owner', 'treasury', referenced, {})).toMatch(/repo book already has/);
+    expect(promotionRenameError('owner', 'fresh', referenced, {})).toMatch(/already being copied/);
+    expect(
+      promotionRenameError('owner', 'owner-2', referenced, {
+        treasury: { action: 'copy-under-new-name', name: 'owner-2' },
+      })
+    ).toMatch(/Another entry/);
+  });
+
+  it('accepts a free, valid name', () => {
+    expect(promotionRenameError('owner', 'owner-2', referenced, {})).toBeUndefined();
   });
 });

@@ -356,7 +356,12 @@ export default function DeployWizardPage() {
         <PromoteWorkflowDialog
           open={promoteOpen}
           onOpenChange={setPromoteOpen}
-          input={{ plan }}
+          input={{
+            plan,
+            ...(draft.workflowRef
+              ? { workflow: { repoPathOrUrl: draft.workflowRef.repoPathOrUrl, ...(draft.workflowRef.local ? { local: true as const } : {}) } }
+              : {}),
+          }}
           hooks={draft.workflowOutputs?.hooks ?? []}
           onPromoted={() => navigate('/workflows')}
         />

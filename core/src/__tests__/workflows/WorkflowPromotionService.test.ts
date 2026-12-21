@@ -356,6 +356,82 @@ describe('WorkflowPromotionService', () => {
     expect(files.get('ignite/addressbook.json')).toBe(priorBook);
   });
 
+  // Review item: plan-based promotion of a repo-workflow draft resolved
+  // pointers against the local book, so a same-named local entry's address
+  // was copied into the target repo.
+  it('resolves a repo-workflow draft against that workflow\'s repo book, not the local one', async () => {
+    const localAddress = '0x1111111111111111111111111111111111111111' as const;
+    const sourceRepoAddress = '0x3333333333333333333333333333333333333333' as const;
+    const pointerPlan = oneSourcePlan();
+    pointerPlan.steps[0] = { id: 'deploy', kind: 'deploy', contractId: 'one', args: { owner: { $book: { name: 'owner' } } } };
+    const contextualBook = vi.fn(async (_profile: string, workflow?: { repoPathOrUrl: string }) => workflow
+      ? { source: 'repo' as const, sourceKey: `repo:${workflow.repoPathOrUrl}`, bookHash: 'd'.repeat(64), file: { schemaVersion: 1 as const, entries: [{ name: 'owner', address: sourceRepoAddress }] } }
+      : { source: 'local' as const, sourceKey: 'local', bookHash: 'e'.repeat(64), file: { schemaVersion: 1 as const, entries: [{ name: 'owner', address: localAddress }] } });
+    const service = makeService({ contextualBook });
+    const target = { repoPathOrUrl: '/target', name: 'from-draft' };
+    const preview = await service.promote({ mode: 'preview', target, plan: pointerPlan, workflow: { repoPathOrUrl: '/source-repo' } }, 'p1');
+    expect(contextualBook).toHaveBeenCalledWith('p1', { repoPathOrUrl: '/source-repo' });
+    expect(preview.referencedEntries).toEqual([expect.objectContaining({ name: 'owner', resolutions: { '1': sourceRepoAddress }, source: 'repo' })]);
+    await service.promote({ mode: 'apply', previewId: preview.previewId, target, plan: pointerPlan, workflow: { repoPathOrUrl: '/source-repo' }, hooks: [] }, 'p1');
+    const book = JSON.parse(files.get('ignite/addressbook.json')!) as { entries: Array<{ name: string; address: string }> };
+    expect(book.entries).toEqual([{ name: 'owner', address: sourceRepoAddress }]);
+  });
+
+  it('uses the local book for a local-workflow draft', async () => {
+    const pointerPlan = oneSourcePlan();
+    pointerPlan.steps[0] = { id: 'deploy', kind: 'deploy', contractId: 'one', args: { owner: { $book: { name: 'owner' } } } };
+    const contextualBook = vi.fn(async () => ({ source: 'local' as const, sourceKey: 'local', bookHash: 'e'.repeat(64), file: { schemaVersion: 1 as const, entries: [{ name: 'owner', address: '0x1111111111111111111111111111111111111111' as const }] } }));
+    const service = makeService({ contextualBook });
+    await service.promote({ mode: 'preview', target: { repoPathOrUrl: '/target', name: 'x' }, plan: pointerPlan, workflow: { repoPathOrUrl: '\0local-workflows', local: true } }, 'p1');
+    expect(contextualBook).toHaveBeenCalledWith('p1', undefined);
+  });
+
+  // Review item: promotion wrote the target book without the shared schema
+  // parse, so an over-cap book landed on disk and every later read rejected it.
+  it('rejects a promotion that would push the target book past the entry cap, writing nothing', async () => {
+    const full = Array.from({ length: 512 }, (_, index) => ({ name: `entry-${index}`, address: '0x2222222222222222222222222222222222222222' }));
+    const priorBook = `${JSON.stringify({ schemaVersion: 1, entries: full }, null, 2)}\n`;
+    files.set('ignite/addressbook.json', priorBook);
+    const pointerPlan = oneSourcePlan();
+    pointerPlan.steps[0] = { id: 'deploy', kind: 'deploy', contractId: 'one', args: { owner: { $book: { name: 'owner' } } } };
+    const service = makeService({ contextualBook: async () => ({ source: 'local', sourceKey: 'local', bookHash: HASH, file: { schemaVersion: 1, entries: [{ name: 'owner', address: '0x1111111111111111111111111111111111111111' }] } }) });
+    const target = { repoPathOrUrl: '/target', name: 'capped' };
+    const preview = await service.promote({ mode: 'preview', target, plan: pointerPlan }, 'p1');
+    await expect(service.promote({ mode: 'apply', previewId: preview.previewId, target, plan: pointerPlan, hooks: [] }, 'p1')).rejects.toMatchObject({ code: 'PROMOTION_TARGET_BOOK_INVALID', statusCode: 422 });
+    expect(files.get('ignite/addressbook.json')).toBe(priorBook);
+    expect(files.has('ignite/workflows/capped.json')).toBe(false);
+  });
+
+  // Review item: rollback ran its restores unguarded, so one failed restore
+  // left the others applied.
+  it('attempts every restore and reports the files it could not restore', async () => {
+    const priorBook = `${JSON.stringify({ schemaVersion: 1, entries: [] }, null, 2)}\n`;
+    files.set('ignite/addressbook.json', priorBook);
+    const pointerPlan = oneSourcePlan();
+    pointerPlan.steps[0] = { id: 'deploy', kind: 'deploy', contractId: 'one', args: { owner: { $book: { name: 'owner' } } } };
+    const run = promotedRun();
+    const restored: string[] = [];
+    const service = makeService({
+      contextualBook: async () => ({ source: 'local', sourceKey: 'local', bookHash: HASH, file: { schemaVersion: 1, entries: [{ name: 'owner', address: '0x1111111111111111111111111111111111111111' }] } }),
+      getRun: async (_profile, id) => (id === run.id ? run : undefined),
+      withWorkflowWriteLock: async (_repo, fn) => fn({
+        readFile: async (file) => files.get(file) ?? null,
+        writeFile: async (file, contents) => { if (file.startsWith('ignite/deployments/')) throw new Error('artifact write failed'); files.set(file, contents); },
+        restoreFile: async (file, contents) => {
+          restored.push(file);
+          if (file.startsWith('ignite/workflows/')) throw new Error('restore failed');
+          if (contents === null) files.delete(file); else files.set(file, contents);
+        },
+      }),
+    });
+    const target = { repoPathOrUrl: '/target', name: 'partial' };
+    const preview = await service.promote({ mode: 'preview', target, plan: pointerPlan }, 'p1');
+    await expect(service.promote({ mode: 'apply', previewId: preview.previewId, target, plan: pointerPlan, hooks: [], adoptRunIds: [run.id] }, 'p1'))
+      .rejects.toMatchObject({ code: 'PROMOTION_ROLLBACK_INCOMPLETE', message: expect.stringContaining('ignite/workflows/partial.json') });
+    expect(restored).toEqual(['ignite/workflows/partial.json', 'ignite/addressbook.json']);
+    expect(files.get('ignite/addressbook.json')).toBe(priorBook);
+  });
+
   function makeService(overrides: Partial<WorkflowPromotionServiceDeps> = {}) {
     return new WorkflowPromotionService({
       inspectSource: async () => ({ origin: 'https://example.test/repo.git', commit: SHA, tags: ['v1.0.0'], branch: 'main', dirty: false }),
