@@ -79,14 +79,6 @@ export class AddressBookStore {
     return { file: parseAddressBook(raw), raw, bookHash: hashAddressBookRaw(raw) };
   }
 
-  async raw(profileId: string): Promise<string> {
-    try { return await fs.readFile(this.file(profileId), 'utf8'); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '';
-      throw error;
-    }
-  }
-
   async rawBytes(profileId: string): Promise<Buffer> {
     try { return await fs.readFile(this.file(profileId)); }
     catch (error) {

@@ -151,9 +151,6 @@ export function isValueRef(value: unknown): value is ValueRef {
   return ValueRefSchema.safeParse(value).success;
 }
 export const BookPointerSchema = z.object({ $book: z.object({ name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/) }).strict() }).strict() satisfies z.ZodType<BookPointer>;
-export function isBookPointer(value: unknown): value is BookPointer {
-  return BookPointerSchema.safeParse(value).success;
-}
 
 export const ArgValuesSchema = z.record(z.string(), z.unknown());
 // Wire-level shape guard only (nested parens/brackets allowed for tuple and
@@ -1134,7 +1131,6 @@ export interface ValidateDeploymentRequest {
   rpcSelection: RpcSelection;
   explorerSelection?: Record<string, string[]>;
   workflow?: WorkflowRunRequest;
-  expectedBookHash?: Record<string, string>;
 }
 
 export interface ValidateDeploymentData {
@@ -1209,6 +1205,9 @@ export const PointerSuggestionResponseSchema = createApiResponseSchema<PointerSu
 );
 
 export interface CreateRunRequest extends ValidateDeploymentRequest {
+  // Book hashes from the reviewed validation. Launch re-reads every book and
+  // rejects with BOOK_OUT_OF_SYNC if one changed since review.
+  expectedBookHash?: Record<string, string>;
   name?: string;
   idempotencyKey: string;
 }
@@ -1340,7 +1339,6 @@ export const ValidateDeploymentRequestSchema =
       rpcSelection: RpcSelectionSchema,
       explorerSelection: DeploymentExplorerSelectionSchema.optional(),
       workflow: WorkflowRunRequestSchema.optional(),
-      expectedBookHash: z.record(z.string().min(1), z.string().regex(SHA256_HEX)).optional(),
     }),
   );
 
