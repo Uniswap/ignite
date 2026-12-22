@@ -32,7 +32,7 @@ import {
   buildRuntimeCode,
   predictPlanAddresses,
 } from '../deployments/schedule.js';
-import { dynamicDeterministicStepIds, mergeArgs, mergeCallTarget, mergeLibraries, validateDependencies } from '../deployments/resolver.js';
+import { dynamicDeterministicStepIds, mergeArgs, mergeCallTarget, mergeLibraries, planWithSteps, stepsWithDependencies, validateDependencies } from '../deployments/resolver.js';
 import { ArtifactFreezeService } from '../deployments/ArtifactFreezeService.js';
 import { DeploymentTypeService } from '../deployments/DeploymentTypeService.js';
 import { renderArtifact } from '../deployments/artifact.js';
@@ -328,8 +328,14 @@ export function createDeploymentHandlers(
         const profile = await profileId();
         const frozen = await d.freezeInputs(profile, body.contracts);
         // $book pointers resolve against the bound workflow's book, the same
-        // way validation resolves them, before any argument is encoded.
-        const plan = (await d.resolveBookPointers(draftPlan, frozen, profile, body.workflow)).plan;
+        // way validation resolves them, before any argument is encoded. Only
+        // this step and the steps it points at are resolved and predicted, so
+        // an unresolved entry elsewhere in the draft does not block it.
+        const scoped = planWithSteps(
+          draftPlan,
+          stepsWithDependencies(draftPlan, [candidate.id], body.chainIds)
+        );
+        const plan = (await d.resolveBookPointers(scoped, frozen, profile, body.workflow)).plan;
         const step = plan.steps.find((item) => item.id === candidate.id) as typeof candidate;
         const input = frozen[step.contractId];
         if (!input)

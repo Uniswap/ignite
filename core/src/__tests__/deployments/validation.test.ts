@@ -785,4 +785,25 @@ describe('storageSlotChanges', () => {
     expect(resolveBookPointers).toHaveBeenCalledWith(draft, frozen, 'p1', binding);
     expect(trace).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ stepId: 'pause', to: target })]), 'pause');
   });
+
+  // The replay sends the steps up to the traced one; a later step naming an
+  // unresolved book entry is not part of it and must not block the trace.
+  it('resolves book pointers only for the steps the replay sends', async () => {
+    const trace = vi.fn(async () => ({ storage: {} }));
+    const draft = plan();
+    draft.steps.push({ id: 'later', kind: 'call', target: { kind: 'book', name: 'missing' }, signature: 'pause()' });
+    const resolveBookPointers = vi.fn(async (candidate: DeploymentPlan) => ({ plan: candidate }));
+    await expect(storageSlotChanges(draft, { '1': 'rpc-1' }, 1, 'deploy-token', undefined, {
+      profileId: 'p1',
+      resolveBookPointers,
+      freezeContractTypes: vi.fn(async () => ({})),
+      freezeInputs: vi.fn(async () => frozen),
+      resolveRpcEndpoint: vi.fn(async () => ({ id: 'rpc-1', url: 'https://rpc.example/secret' })),
+      listAccounts: vi.fn(async () => [{ pluginId: 'key', name: 'Key', state: 'ok', accounts: [{ id: 'account', address: ADDRESS }] }]),
+      createClient: vi.fn(() => ({ estimateGas: async () => 0n, getBalance: async () => 0n, estimateFeesPerGas: async () => ({}), getTransactionCount: async () => 0, getCode: async () => '0x' as `0x${string}` })),
+      deploymentTypes: { prepare: vi.fn(), list: vi.fn(), validate: vi.fn() },
+      makeForkRunner: vi.fn(async () => ({ run: vi.fn(), storageSlotChanges: trace })),
+    } as never)).resolves.toEqual({ storage: {} });
+    expect(resolveBookPointers.mock.calls[0]![0].steps.map((step) => step.id)).toEqual(['deploy-token']);
+  });
 });
