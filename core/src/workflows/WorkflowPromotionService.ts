@@ -66,7 +66,7 @@ export interface WorkflowPromotionServiceDeps {
 }
 
 export class WorkflowPromotionError extends Error {
-  constructor(readonly statusCode: 400 | 404 | 409 | 422, readonly code: string, message: string) { super(message); }
+  constructor(readonly statusCode: 400 | 404 | 409 | 422 | 500, readonly code: string, message: string) { super(message); }
 }
 
 export class WorkflowPromotionService {
@@ -258,7 +258,9 @@ export class WorkflowPromotionService {
           for (const [path, contents] of restores) {
             try { await files.restoreFile(path, contents); } catch { failed.push(path); }
           }
-          if (failed.length) throw new WorkflowPromotionError(409, 'PROMOTION_ROLLBACK_INCOMPLETE', `Promotion failed and these files could not be restored: ${failed.join(', ')}`);
+          // Not a 409: clients read a conflict as a stale preview and would
+          // refresh it, dropping the list of files left modified.
+          if (failed.length) throw new WorkflowPromotionError(500, 'PROMOTION_ROLLBACK_INCOMPLETE', `Promotion failed (${error instanceof Error ? error.message : String(error)}) and these files could not be restored: ${failed.join(', ')}`);
           throw error;
         }
       }, profileId);

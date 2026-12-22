@@ -475,7 +475,7 @@ describe('WorkflowPromotionService', () => {
     const target = { repoPathOrUrl: '/target', name: 'partial' };
     const preview = await service.promote({ mode: 'preview', target, plan: pointerPlan }, 'p1');
     await expect(service.promote({ mode: 'apply', previewId: preview.previewId, target, plan: pointerPlan, hooks: [], adoptRunIds: [run.id] }, 'p1'))
-      .rejects.toMatchObject({ code: 'PROMOTION_ROLLBACK_INCOMPLETE', message: expect.stringContaining('ignite/workflows/partial.json') });
+      .rejects.toMatchObject({ code: 'PROMOTION_ROLLBACK_INCOMPLETE', statusCode: 500, message: expect.stringMatching(/artifact write failed[\s\S]*ignite\/workflows\/partial\.json/) });
     expect(restored).toEqual(['ignite/workflows/partial.json', 'ignite/addressbook.json']);
     expect(files.get('ignite/addressbook.json')).toBe(priorBook);
   });

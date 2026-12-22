@@ -74,6 +74,22 @@ export function promotionEntryAddresses(
   ];
 }
 
+// Only these conflicts mean the preview no longer matches the target and a
+// refreshed preview resolves them. Any other failure, such as a rollback that
+// left files modified, has to reach the user as an error.
+const STALE_PREVIEW_CODES = new Set([
+  'PROMOTION_PREVIEW_STALE',
+  'PROMOTION_BOOK_CONFLICT',
+  'WORKFLOW_NAME_CONFLICT',
+]);
+export function promotionApplyFailureIsStale(cause: unknown): cause is ApiError {
+  return (
+    cause instanceof ApiError &&
+    cause.status === 409 &&
+    STALE_PREVIEW_CODES.has(String(cause.body.code))
+  );
+}
+
 export function promotionPreviewRequest(
   target: WorkflowPromotionTarget,
   input: PromotionInput
@@ -251,7 +267,7 @@ export default function PromoteWorkflowDialog({
       onOpenChange(false);
       onPromoted(target);
     } catch (cause) {
-      if (cause instanceof ApiError && cause.status === 409) {
+      if (promotionApplyFailureIsStale(cause)) {
         dispatch(
           triggerToast({
             title: 'Promotion preview is stale',
