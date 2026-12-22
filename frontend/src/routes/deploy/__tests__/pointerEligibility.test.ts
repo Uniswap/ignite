@@ -189,6 +189,97 @@ describe('eligiblePointerSteps', () => {
     expect(callOptions.map((option) => option.stepId)).not.toContain('call');
   });
 
+  it('treats a create2 deploy pointing at a create-mode raw initcode call as dynamic', () => {
+    const state = draft();
+    state.chains = [1];
+    const proxy = {
+      kind: 'address' as const,
+      address: '0x4e59b44847b379578588920cA78FbF26c0B4956C' as `0x${string}`,
+    };
+    state.steps.splice(0, 0, {
+      id: 'factory',
+      kind: 'call',
+      target: proxy,
+      create2: { mode: 'create', initcode: '0x60', abi: [] },
+    });
+    state.deployExtras['deploy-B'] = {
+      strategy: { kind: 'create2', salt: `0x${'1'.repeat(64)}` },
+    };
+    state.steps[2].args = {
+      factory: { $ref: { kind: 'step', stepId: 'factory' } },
+    };
+
+    // StrategySection only shows "Predict addresses" for static chains.
+    expect(partitionDeterministicChains(state, 'deploy-B')).toEqual({
+      staticChains: [],
+      dynamicChains: [1],
+    });
+  });
+
+  it('treats a create2-mode raw initcode call as a deterministic consumer and producer', () => {
+    const state = draft();
+    state.chains = [1];
+    const proxy = {
+      kind: 'address' as const,
+      address: '0x4e59b44847b379578588920cA78FbF26c0B4956C' as `0x${string}`,
+    };
+    const salt = `0x${'0'.repeat(64)}` as `0x${string}`;
+    const inputs = [{ name: 'owner', type: 'address' }];
+    // deploy-A is a plain create, so a create2 call taking it is dynamic, and
+    // so is a create2 deploy that takes that call.
+    state.steps.splice(1, 0, {
+      id: 'wrapper',
+      kind: 'call',
+      target: proxy,
+      create2: { salt, initcode: '0x60', inputs, abi: [] },
+      args: { owner: { $ref: { kind: 'step', stepId: 'deploy-A' } } },
+    });
+    state.deployExtras['deploy-B'] = {
+      strategy: { kind: 'create2', salt: `0x${'1'.repeat(64)}` },
+    };
+    state.steps[2].args = {
+      wrapper: { $ref: { kind: 'step', stepId: 'wrapper' } },
+    };
+    expect(partitionDeterministicChains(state, 'wrapper')).toEqual({
+      staticChains: [],
+      dynamicChains: [1],
+    });
+    expect(partitionDeterministicChains(state, 'deploy-B')).toEqual({
+      staticChains: [],
+      dynamicChains: [1],
+    });
+  });
+
+  it('keeps a create2 deploy predictable when it points at a static create2-mode raw initcode call', () => {
+    const state = draft();
+    state.chains = [1];
+    const proxy = {
+      kind: 'address' as const,
+      address: '0x4e59b44847b379578588920cA78FbF26c0B4956C' as `0x${string}`,
+    };
+    state.steps.splice(0, 0, {
+      id: 'factory',
+      kind: 'call',
+      target: proxy,
+      create2: { salt: `0x${'0'.repeat(64)}`, initcode: '0x60', abi: [] },
+    });
+    state.deployExtras['deploy-B'] = {
+      strategy: { kind: 'create2', salt: `0x${'1'.repeat(64)}` },
+    };
+    state.steps[2].args = {
+      factory: { $ref: { kind: 'step', stepId: 'factory' } },
+    };
+
+    expect(partitionDeterministicChains(state, 'factory')).toEqual({
+      staticChains: [1],
+      dynamicChains: [],
+    });
+    expect(partitionDeterministicChains(state, 'deploy-B')).toEqual({
+      staticChains: [1],
+      dynamicChains: [],
+    });
+  });
+
   it('explains why later call targets are unavailable but permits static deterministic argument pointers', () => {
     const state = draft();
     state.steps.splice(1, 0, { id: 'call', kind: 'call', target: null });

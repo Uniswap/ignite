@@ -27,28 +27,54 @@ export function referencesStep(value: unknown, id: string): boolean {
   return false;
 }
 
+/** Strategy a pointer at this step resolves with, mirroring core's
+ * refTargetStrategy. A raw initcode call creates through the CREATE2 proxy
+ * (mode 'create2', the default) or the plain-create factory (mode 'create'),
+ * so it resolves like a deploy with that strategy. Any other call creates
+ * nothing and cannot be pointed at. */
+function draftRefStrategyKind(
+  draft: DeployDraftState,
+  step: DraftStep
+): 'create' | 'create2' | 'create3' | 'plugin' | undefined {
+  if (step.kind === 'deploy') return draftStrategyKind(draft, step.id);
+  if (!step.create2) return undefined;
+  return step.create2.mode === 'create' ? 'create' : 'create2';
+}
+
+function isDeterministicDraftStep(
+  draft: DeployDraftState,
+  step: DraftStep | undefined
+): step is DraftStep {
+  if (!step) return false;
+  const kind = draftRefStrategyKind(draft, step);
+  return kind !== undefined && kind !== 'create';
+}
+
 /**
- * Returns deployment inputs after the same per-chain override merge used by
- * the deployment resolver. This graph intentionally excludes calls: they do
- * not produce deterministic deployment addresses.
+ * Returns the steps whose addresses fix this step's address, after the same
+ * per-chain override merge used by the deployment resolver. Deploy steps and
+ * raw initcode calls take part on both sides, since a raw initcode call's
+ * args are part of its initcode. Call targets never do, and other calls
+ * produce no address.
  */
 export function predictionDependencies(
   draft: DeployDraftState,
   step: DraftStep,
   chainId: number
 ): string[] {
-  if (step.kind !== 'deploy') return [];
-  const extras = draft.deployExtras[step.id];
+  if (step.kind === 'call' && !step.create2) return [];
   const args = {
     ...(step.args ?? {}),
     ...(step.argsPerChain?.[String(chainId)] ?? {}),
   };
+  const extras =
+    step.kind === 'deploy' ? draft.deployExtras[step.id] : undefined;
   const libraries = {
     ...(extras?.libraries ?? {}),
     ...(extras?.librariesPerChain?.[String(chainId)] ?? {}),
   };
   return draft.steps.flatMap((candidate) => {
-    if (candidate.kind !== 'deploy') return [];
+    if (draftRefStrategyKind(draft, candidate) === undefined) return [];
     const id = candidate.id;
     const linked =
       referencesStep(args, id) ||
@@ -115,7 +141,9 @@ function draftStrategyKind(
   return draft.deployExtras[stepId]?.strategy.kind ?? 'create';
 }
 
-/** Draft-shaped counterpart to core's dynamicDeterministicStepIds. */
+/** Draft-shaped counterpart to core's dynamicDeterministicStepIds. A raw
+ * initcode call in create2 mode is deterministic like a create2 deploy, and a
+ * create-mode one is nonce-derived like a plain create. */
 export function dynamicDeterministicDraftStepIds(
   draft: DeployDraftState,
   chainId: number
@@ -127,12 +155,7 @@ export function dynamicDeterministicDraftStepIds(
     const known = memo.get(id);
     if (known !== undefined) return known;
     const step = byId.get(id);
-    if (
-      !step ||
-      step.kind !== 'deploy' ||
-      draftStrategyKind(draft, id) === 'create'
-    )
-      return false;
+    if (!isDeterministicDraftStep(draft, step)) return false;
     // Deterministic-only cycles remain prediction cycles, rather than making
     // either side dynamic. This matches the resolver's cycle-safe walk.
     if (visiting.has(id)) return false;
@@ -140,25 +163,16 @@ export function dynamicDeterministicDraftStepIds(
     const result = predictionDependencies(draft, step, chainId).some(
       (targetId) => {
         const target = byId.get(targetId);
-        return Boolean(
-          target &&
-          target.kind === 'deploy' &&
-          (draftStrategyKind(draft, target.id) === 'create' ||
-            dynamic(target.id))
-        );
+        const kind = target && draftRefStrategyKind(draft, target);
+        return kind === 'create' || (kind !== undefined && dynamic(targetId));
       }
     );
     visiting.delete(id);
     memo.set(id, result);
     return result;
   };
-  for (const step of draft.steps) {
-    if (
-      step.kind === 'deploy' &&
-      draftStrategyKind(draft, step.id) !== 'create'
-    )
-      dynamic(step.id);
-  }
+  for (const step of draft.steps)
+    if (isDeterministicDraftStep(draft, step)) dynamic(step.id);
   return new Set(
     [...memo].flatMap(([id, isDynamic]) => (isDynamic ? [id] : []))
   );
