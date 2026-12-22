@@ -95,6 +95,9 @@ export function resolveStepValues(step: Step, chainId: number, resolveRef: (step
   const result: { args: ArgValues; target?: Hex; libraries?: Record<string, Hex>; pointers: Record<string, Hex> } = { args, pointers };
   if (step.kind === 'call') {
     const target = mergeCallTarget(step, chainId);
+    // Book targets are frozen to address targets during validation; one
+    // reaching execution means resolution was skipped.
+    if (target.kind === 'book') throw new IgniteError(`Call target ${step.id} still names address book entry ${target.name}`, 'BOOK_TARGET_UNRESOLVED', { stepId: step.id, entry: target.name });
     result.target = target.kind === 'address' ? target.address : resolve(target.stepId, 'target');
   } else {
     const libraries: Record<string, Hex> = {};
