@@ -299,22 +299,31 @@ export function dynamicDeterministicStepIds(plan: DeploymentPlan, chainId: numbe
   const byId = new Map(plan.steps.map((step) => [step.id, step]));
   const memo = new Map<string, boolean>();
   const visiting = new Set<string>();
+  // A create2 call is deterministic like a create2 deploy: its address commits
+  // to its args, so a pointer at a nonce-derived address makes it dynamic too.
+  const deterministic = (step: Step | undefined): step is Step => {
+    if (!step) return false;
+    const strategy = refTargetStrategy(step);
+    return strategy !== undefined && strategy.kind !== 'create';
+  };
   const dynamic = (id: string): boolean => {
     const known = memo.get(id); if (known !== undefined) return known;
     const step = byId.get(id);
-    if (!step || step.kind !== 'deploy' || !step.strategy || step.strategy.kind === 'create') return false;
+    if (!deterministic(step)) return false;
     // A deterministic-only cycle remains the existing prediction-cycle error;
     // it is not evidence that either input is runtime-dynamic.
     if (visiting.has(id)) return false;
     visiting.add(id);
     const result = collectRefs(step, chainId).some((ref) => {
+      if (ref.path === 'target') return false;
       const target = byId.get(ref.stepId);
-      if (!target || target.kind !== 'deploy') return false;
-      return !target.strategy || target.strategy.kind === 'create' || dynamic(target.id);
+      const strategy = target && refTargetStrategy(target);
+      if (!target || !strategy) return false;
+      return strategy.kind === 'create' || dynamic(target.id);
     });
     visiting.delete(id); memo.set(id, result); return result;
   };
-  for (const step of plan.steps) if (step.kind === 'deploy' && step.strategy && step.strategy.kind !== 'create' && dynamic(step.id)) memo.set(step.id, true);
+  for (const step of plan.steps) if (deterministic(step) && dynamic(step.id)) memo.set(step.id, true);
   return new Set([...memo].flatMap(([id, value]) => value ? [id] : []));
 }
 

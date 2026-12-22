@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { DeploymentPlan, FrozenInputs } from '@ignite/api';
 import { concatHex, encodeAbiParameters, getContractAddress, keccak256, toFunctionSelector } from 'viem';
 import { CREATE2_PROXY_ADDRESS, CREATEX_ADDRESS } from '@ignite/api';
-import { buildRuntimeCode, buildSchedule, computeCreateAddresses, predictPlanAddresses } from '../../deployments/schedule.js';
+import { buildChainPredictions, buildRuntimeCode, buildSchedule, computeCreateAddresses, predictPlanAddresses } from '../../deployments/schedule.js';
+import { dynamicDeterministicStepIds } from '../../deployments/resolver.js';
 import { create3Calldata } from '../../deployments/create3.js';
 import { predictCreate2Address } from '../../deployments/create2.js';
 
@@ -113,6 +114,43 @@ describe('execution schedule', () => {
       expect(entries[1]).toMatchObject({ stepId: 'v2', kind: 'tx', to: null, data: expected(owner).full, address: v2Address });
       expect(entries[1]).not.toHaveProperty('predictedAddress');
       expect((entries[3]!.data as string).toLowerCase()).toContain(v2Address.slice(2).toLowerCase());
+    });
+
+    // A create2 step whose args point at a nonce-derived address cannot be
+    // predicted up front; both shapes below once failed the whole chain.
+    it('predicts a create2 deploy that points at a create-mode raw step only during the run', async () => {
+      const shape: DeploymentPlan = { ...plan, contracts: plan.contracts, steps: [
+        { id: 'factory', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, create2: { mode: 'create', initcode, inputs: [{ name: 'feeToSetter', type: 'address' }] }, args: { feeToSetter: owner } },
+        { id: 'router', kind: 'deploy', contractId: 'r', strategy: { kind: 'create2', salt }, args: { factory: { $ref: { kind: 'step', stepId: 'factory' } } } },
+      ] };
+      const routerFrozen: FrozenInputs = { ...frozen, r: { ...frozen.c, abi: [{ type: 'constructor', inputs: [{ name: 'factory', type: 'address' }] }] } };
+      expect(dynamicDeterministicStepIds(shape, 1)).toEqual(new Set(['router']));
+      expect(predictPlanAddresses(shape, routerFrozen, 1)).toEqual({});
+      const snapshot = await buildChainPredictions(shape, routerFrozen, 1, { client: { getTransactionCount: async () => 4 }, signers: new Map([['factory', from], ['router', from]]) });
+      const factory = getContractAddress({ from, nonce: 4n });
+      const routerCode = concatHex(['0x6000', encodeAbiParameters([{ type: 'address' }], [factory])]);
+      expect(snapshot.entries.router).toMatchObject({ provisional: true, predictedAddress: predictCreate2Address(salt, keccak256(routerCode) as `0x${string}`) });
+    });
+
+    it('predicts a raw initcode step that points at an earlier plain create only during the run', async () => {
+      const shape: DeploymentPlan = { ...plan, steps: [
+        { id: 'first', kind: 'deploy', contractId: 'c' },
+        { id: 'v2', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, create2: { salt, initcode, inputs: [{ name: 'feeToSetter', type: 'address' }] }, args: { feeToSetter: { $ref: { kind: 'step', stepId: 'first' } } } },
+      ] };
+      expect(dynamicDeterministicStepIds(shape, 1)).toEqual(new Set(['v2']));
+      expect(predictPlanAddresses(shape, frozen, 1)).toEqual({});
+      const snapshot = await buildChainPredictions(shape, frozen, 1, { client: { getTransactionCount: async () => 2 }, signers: new Map([['first', from], ['v2', from]]) });
+      const first = getContractAddress({ from, nonce: 2n });
+      expect(snapshot.entries.v2).toMatchObject({ provisional: true, predictedAddress: expected(first).address });
+    });
+
+    it('predicts a raw initcode step that points at an earlier create-mode raw step only during the run', () => {
+      const shape: DeploymentPlan = { ...plan, steps: [
+        { id: 'first', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, create2: { mode: 'create', initcode } },
+        { id: 'v2', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, create2: { salt, initcode, inputs: [{ name: 'feeToSetter', type: 'address' }] }, args: { feeToSetter: { $ref: { kind: 'step', stepId: 'first' } } } },
+      ] };
+      expect(dynamicDeterministicStepIds(shape, 1)).toEqual(new Set(['v2']));
+      expect(predictPlanAddresses(shape, frozen, 1)).toEqual({});
     });
 
     it('fails loudly when an input has no argument', () => {

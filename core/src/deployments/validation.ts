@@ -1145,6 +1145,9 @@ async function validateCreate2(
         };
     }
     for (const step of create2Calls) {
+      // A dynamic create2 call is predicted again at execution, which checks
+      // the address for code before it sends.
+      if (snapshot.dynamic.has(step.id)) continue;
       const current = predictions[step.id];
       if (!current) throw new Error(`No predicted address for create2 call ${step.id}`);
       const code = await client.getCode({ address: current.predictedAddress });
@@ -1157,7 +1160,7 @@ async function validateCreate2(
           ),
         };
     }
-    const provisionalSteps = deterministic.filter((step) => snapshot.dynamic.has(step.id)).map((step) => {
+    const provisionalSteps = [...deterministic, ...create2Calls].filter((step) => snapshot.dynamic.has(step.id)).map((step) => {
       const entry = snapshot.entries[step.id];
       return hasPredicted(entry)
         ? { stepId: step.id, predictedAddress: entry.predictedAddress, ...(entry.notes?.length ? { note: entry.notes.join('; ') } : {}) }
