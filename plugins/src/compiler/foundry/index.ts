@@ -60,10 +60,7 @@ interface FoundryArtifact {
       userdoc?: any;
     };
     settings?: {
-      optimizer?: {
-        enabled: boolean;
-        runs: number;
-      };
+      optimizer?: SolcOptimizerSettings;
       evmVersion?: string;
       viaIR?: boolean;
       metadata?: {
@@ -150,6 +147,87 @@ export function foundryVerifyArgs(
   ];
 }
 
+type SolcOptimizerSettings = {
+  enabled?: boolean;
+  runs?: number;
+  details?: Record<string, unknown> & { yulDetails?: Record<string, unknown> };
+};
+
+// solc's two optimizer presets, selected by `enabled` and then overridden by
+// any `details`. The metadata records `enabled` only when the resulting
+// components equal one of these presets; otherwise it records the fully
+// expanded `details` and no `enabled` (for example optimizer_details =
+// { yul = false } with the optimizer on).
+const SOLC_OPTIMIZER_PRESETS: Record<"true" | "false", Record<string, boolean>> = {
+  false: {
+    peephole: true,
+    inliner: false,
+    jumpdestRemover: true,
+    orderLiterals: false,
+    deduplicate: false,
+    cse: false,
+    constantOptimizer: false,
+    yul: false,
+    simpleCounterForLoopUncheckedIncrement: true,
+  },
+  true: {
+    peephole: true,
+    inliner: true,
+    jumpdestRemover: true,
+    orderLiterals: true,
+    deduplicate: true,
+    cse: true,
+    constantOptimizer: true,
+    yul: true,
+    simpleCounterForLoopUncheckedIncrement: true,
+  },
+};
+
+// Compares the optimizer components the bytecode was built with, not the raw
+// keys: the artifact metadata and forge's standard JSON spell the same
+// configuration differently.
+function optimizerSettingsMismatches(
+  expected: SolcOptimizerSettings | undefined,
+  actual: SolcOptimizerSettings | undefined,
+): Array<[string, unknown, unknown]> {
+  const actualEnabled = actual?.enabled ?? false;
+  const actualDetails = actual?.details ?? {};
+  const pairs: Array<[string, unknown, unknown]> = [];
+  const expectedDetails = expected?.details;
+  if (expectedDetails === undefined) {
+    const expectedEnabled = expected?.enabled ?? false;
+    pairs.push(["optimizer.enabled", expectedEnabled, actualEnabled]);
+    if (expectedEnabled === actualEnabled) {
+      // Details in the standard JSON must leave the components on the preset
+      // the artifact records.
+      const preset = SOLC_OPTIMIZER_PRESETS[expectedEnabled ? "true" : "false"];
+      for (const [key, got] of Object.entries(actualDetails)) {
+        if (typeof got === "boolean" && key in preset) pairs.push([`optimizer.details.${key}`, preset[key], got]);
+      }
+    }
+  } else {
+    // Components the standard JSON leaves unset come from the preset its
+    // `enabled` selects.
+    const preset = SOLC_OPTIMIZER_PRESETS[actualEnabled ? "true" : "false"];
+    for (const [key, want] of Object.entries(expectedDetails)) {
+      if (typeof want !== "boolean") continue;
+      const got = actualDetails[key] ?? preset[key];
+      if (got !== undefined) pairs.push([`optimizer.details.${key}`, want, got]);
+    }
+    // solc leaves yulDetails out of the metadata in some configurations, so
+    // only keys both sides set are comparable.
+    for (const [key, got] of Object.entries(actualDetails.yulDetails ?? {})) {
+      const want = expectedDetails.yulDetails?.[key];
+      if (want !== undefined) pairs.push([`optimizer.details.yulDetails.${key}`, want, got]);
+    }
+  }
+  // runs only shapes the bytecode when some optimizer stage beyond the
+  // minimal preset is on.
+  const runsMatter = expectedDetails !== undefined || expected?.enabled === true;
+  pairs.push(["optimizer.runs", runsMatter ? expected?.runs : undefined, runsMatter ? actual?.runs : undefined]);
+  return pairs;
+}
+
 // A bundle built from the wrong settings fails explorer verification with a
 // bytecode mismatch long after the deploy. Refuse one whose optimizer, viaIR,
 // evmVersion or metadata bytecodeHash differ from the artifact's metadata.
@@ -158,11 +236,10 @@ export function standardJsonSettingsMismatches(
   standardJsonInput: unknown,
 ): string[] {
   const expected = artifact.metadata?.settings;
-  const actual = (standardJsonInput as { settings?: { optimizer?: { enabled?: boolean; runs?: number }; evmVersion?: string; viaIR?: boolean; metadata?: { bytecodeHash?: string } } } | null)?.settings;
+  const actual = (standardJsonInput as { settings?: { optimizer?: SolcOptimizerSettings; evmVersion?: string; viaIR?: boolean; metadata?: { bytecodeHash?: string } } } | null)?.settings;
   if (!expected) return [];
   const pairs: Array<[string, unknown, unknown]> = [
-    ["optimizer.enabled", expected.optimizer?.enabled ?? false, actual?.optimizer?.enabled ?? false],
-    ["optimizer.runs", expected.optimizer?.enabled ? expected.optimizer.runs : undefined, expected.optimizer?.enabled ? actual?.optimizer?.runs : undefined],
+    ...optimizerSettingsMismatches(expected.optimizer, actual?.optimizer),
     ["viaIR", expected.viaIR ?? false, actual?.viaIR ?? false],
     ["evmVersion", expected.evmVersion, expected.evmVersion === undefined ? undefined : actual?.evmVersion],
     // solc defaults bytecodeHash to ipfs when the setting is absent.

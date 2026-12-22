@@ -74,6 +74,50 @@ test('reports every setting where the standard JSON input diverges from the arti
   ]);
 });
 
+// solc 0.8.26 metadata for optimizer = true, optimizer_details = { yul = false }:
+// the components differ from both presets, so it records details and no enabled.
+const yulOffDetails = { peephole: true, inliner: true, jumpdestRemover: true, orderLiterals: true, deduplicate: true, cse: true, constantOptimizer: true, yul: false, simpleCounterForLoopUncheckedIncrement: true };
+const yulOff = { optimizer: { runs: 777, details: yulOffDetails } };
+
+test('accepts custom optimizer details that the metadata records without enabled', () => {
+  // forge writes the same configuration as enabled plus the overridden keys.
+  assert.deepEqual(standardJsonSettingsMismatches(artifact(yulOff), { settings: { optimizer: { enabled: true, runs: 777, details: { yul: false } } } }), []);
+  // optimizer = false with optimizer_details = { yul = true } is recorded the same way.
+  const yulOnly = { optimizer: { runs: 200, details: { peephole: true, inliner: false, jumpdestRemover: true, orderLiterals: false, deduplicate: false, cse: false, constantOptimizer: false, yul: true, yulDetails: { stackAllocation: true }, simpleCounterForLoopUncheckedIncrement: true } } };
+  assert.deepEqual(standardJsonSettingsMismatches(artifact(yulOnly), { settings: { optimizer: { enabled: false, runs: 200, details: { yul: true } } } }), []);
+  // Details that leave the preset unchanged keep enabled in the metadata.
+  assert.deepEqual(standardJsonSettingsMismatches(artifact({ optimizer: { enabled: true, runs: 777 } }), { settings: { optimizer: { enabled: true, runs: 777, details: { yul: true } } } }), []);
+});
+
+test('still compares runs when the metadata records optimizer details', () => {
+  assert.deepEqual(standardJsonSettingsMismatches(artifact(yulOff), { settings: { optimizer: { enabled: true, runs: 200, details: { yul: false } } } }), [
+    'optimizer.runs: artifact 777, standard JSON 200',
+  ]);
+});
+
+test('reports optimizer components that differ from the artifact', () => {
+  // The bundle dropped optimizer_details: yul comes back on.
+  assert.deepEqual(standardJsonSettingsMismatches(artifact(yulOff), { settings: { optimizer: { enabled: true, runs: 777 } } }), [
+    'optimizer.details.yul: artifact false, standard JSON true',
+  ]);
+  // The bundle turned the optimizer off: every stage beyond the minimal preset differs.
+  assert.deepEqual(standardJsonSettingsMismatches(artifact(yulOff), { settings: { optimizer: { enabled: false, runs: 777, details: { yul: false } } } }), [
+    'optimizer.details.inliner: artifact true, standard JSON false',
+    'optimizer.details.orderLiterals: artifact true, standard JSON false',
+    'optimizer.details.deduplicate: artifact true, standard JSON false',
+    'optimizer.details.cse: artifact true, standard JSON false',
+    'optimizer.details.constantOptimizer: artifact true, standard JSON false',
+  ]);
+  // A plain enabled mismatch is still reported as such.
+  assert.deepEqual(standardJsonSettingsMismatches(artifact({ optimizer: { enabled: true, runs: 200 } }), { settings: { optimizer: { enabled: false, runs: 200 } } }), [
+    'optimizer.enabled: artifact true, standard JSON false',
+  ]);
+  // Details added to a preset artifact are caught too.
+  assert.deepEqual(standardJsonSettingsMismatches(artifact({ optimizer: { enabled: true, runs: 200 } }), { settings: { optimizer: { enabled: true, runs: 200, details: { yul: false } } } }), [
+    'optimizer.details.yul: artifact true, standard JSON false',
+  ]);
+});
+
 test('extracts the unset variable forge names when foundry.toml interpolation fails', () => {
   const stderr = 'Error: environment variable `TENDERLY_PUBLIC_RPC_URL` not found\n\nContext:\n- environment variable not found';
   assert.equal(missingConfigEnvVar(stderr), 'TENDERLY_PUBLIC_RPC_URL');
