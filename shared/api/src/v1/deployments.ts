@@ -290,11 +290,17 @@ export function rawCallDataIssues(step: { data?: unknown } & Partial<Record<(typ
     if (step[field] !== undefined) ctx.addIssue({ code: 'custom', message: `data is mutually exclusive with ${field}`, path: [field] });
 }
 
+// Elementary Solidity ABI types, optionally as (nested) arrays. Inputs carry
+// no components, so tuples cannot be described and are rejected too.
+const INT_BITS = '(?:8|16|24|32|40|48|56|64|72|80|88|96|104|112|120|128|136|144|152|160|168|176|184|192|200|208|216|224|232|240|248|256)';
+const ABI_ELEMENTARY_TYPE = new RegExp(`^(?:address|bool|string|bytes(?:[1-9]|[12][0-9]|3[0-2])?|u?int${INT_BITS}?)(?:\\[(?:[1-9][0-9]*)?\\])*$`);
+export function isAbiElementaryType(type: string): boolean { return ABI_ELEMENTARY_TYPE.test(type); }
+
 export const Create2CallDataSchema = z.object({
   mode: z.enum(['create2', 'create']).optional(),
   salt: Hex32Schema.optional(),
   initcode: RawCallDataSchema,
-  inputs: z.array(z.object({ name: z.string().min(1), type: z.string().min(1) }).strict()).max(32).optional(),
+  inputs: z.array(z.object({ name: z.string().min(1), type: z.string().min(1).superRefine((type, ctx) => { if (!isAbiElementaryType(type)) ctx.addIssue({ code: 'custom', message: `${type} is not a Solidity ABI type` }); }) }).strict()).max(32).optional(),
   // ABI of the created contract, for calls that target this step.
   abi: z.array(z.unknown()).max(512).optional(),
 }).strict() satisfies z.ZodType<Create2CallData>;
