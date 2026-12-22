@@ -336,7 +336,10 @@ export const DeploymentPlanSchema = createRequestSchema<DeploymentPlan>(
     chains: z.array(z.number().int().positive()),
     signers: SignerCascadeSchema,
   }).superRefine((plan, ctx) => {
-    if (plan.contracts.length === 0) ctx.addIssue({ code: 'custom', message: 'at least one contract is required', path: ['contracts'] });
+    // A plan of calls to existing addresses or address book entries (an
+    // ownership handover) needs no contract; anything that deploys does.
+    const callsOnly = plan.steps.length > 0 && plan.steps.every((step) => step.kind === 'call' && step.target.kind !== 'step' && Object.values(step.targetPerChain ?? {}).every((target) => target.kind !== 'step'));
+    if (plan.contracts.length === 0 && !callsOnly) ctx.addIssue({ code: 'custom', message: 'at least one contract is required', path: ['contracts'] });
     if (plan.steps.length === 0) ctx.addIssue({ code: 'custom', message: 'at least one step is required', path: ['steps'] });
     if (plan.chains.length === 0) ctx.addIssue({ code: 'custom', message: 'at least one chain is required', path: ['chains'] });
     const duplicate = (values: string[]) => values.find((value, index) => values.indexOf(value) !== index);

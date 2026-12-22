@@ -227,4 +227,19 @@ describe('D5 record compatibility and D6 workflow widening', () => {
       expect(parse({ ...base, args: { owner: '0x1111111111111111111111111111111111111111' } }).success).toBe(false);
     });
   });
+
+  // An ownership handover only calls contracts that already exist.
+  describe('calls-only plans', () => {
+    const base = { schemaVersion: 1, contracts: [], chains: [1], signers: {} };
+    const owner = '0x1111111111111111111111111111111111111111';
+    it('accepts a plan of calls to book entries or addresses with no contracts', () => {
+      expect(DeploymentPlanSchema.safeParse({ ...base, steps: [
+        { id: 'a', kind: 'call', target: { kind: 'book', name: 'v2-factory' }, signature: 'setFeeToSetter(address)', args: { arg0: owner } },
+        { id: 'b', kind: 'call', target: { kind: 'address', address: owner }, signature: 'setOwner(address)', args: { arg0: owner } },
+      ] }).success).toBe(true);
+    });
+    it('still requires a contract when a call targets a step', () => {
+      expect(DeploymentPlanSchema.safeParse({ ...base, steps: [{ id: 'a', kind: 'call', target: { kind: 'step', stepId: 'x' } }] }).success).toBe(false);
+    });
+  });
 });
