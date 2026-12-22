@@ -179,6 +179,20 @@ export function partitionDeterministicChains(
   );
 }
 
+/** A raw initcode call creates a contract too, so a pointer can name it once
+ * it has run. A later one is shown but unavailable, like a later plain create. */
+function rawInitcodePointerStep(
+  target: DraftStep,
+  targetIndex: number,
+  sourceIndex: number,
+  lands: 'deployment' | 'call'
+): EligiblePointerStep[] | undefined {
+  if (target.kind !== 'call' || !target.create2) return undefined;
+  const label = decodeUrlEncodingForDisplay(target.id);
+  if (targetIndex < sourceIndex) return [{ stepId: target.id, label }];
+  return [{ stepId: target.id, label, disabledReason: `Later raw initcode step — lands after this ${lands}` }];
+}
+
 export function eligiblePointerSteps(
   draft: DeployDraftState,
   sourceStepId: string
@@ -191,6 +205,8 @@ export function eligiblePointerSteps(
   // chain context. The ordinary UI path has at least one selected chain.
   const chainIds = draft.chains.length ? draft.chains : [1];
   return draft.steps.flatMap((target, targetIndex) => {
+    const raw = rawInitcodePointerStep(target, targetIndex, sourceIndex, 'deployment');
+    if (raw) return raw;
     if (target.kind !== 'deploy' || target.id === source.id) return [];
     const targetStrategy = draftStrategyKind(draft, target.id);
     const label =
@@ -312,6 +328,9 @@ export function callArgumentPointerSteps(
   const sourceIndex = draft.steps.findIndex((step) => step.id === stepId);
   if (sourceIndex === -1) return [];
   return draft.steps.flatMap((target, targetIndex) => {
+    if (target.id === stepId) return [];
+    const raw = rawInitcodePointerStep(target, targetIndex, sourceIndex, 'call');
+    if (raw) return raw;
     if (target.kind !== 'deploy') return [];
     const label =
       draft.contracts.find((contract) => contract.id === target.contractId)
