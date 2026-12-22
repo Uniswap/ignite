@@ -13,6 +13,7 @@ import {
   acknowledgeArtifactDrift,
   addContracts,
   deployDraftInitialState,
+  draftBookBinding,
   draftIsActive,
   removeContract,
 } from '../deployDraftSlice';
@@ -316,5 +317,13 @@ describe('workflow deploy drafts', () => {
     expect(removed.workflowRef).toEqual(callsOnly.workflowRef);
     expect(removed.steps).toEqual(callsOnly.steps);
     expect(draftIsActive(removed)).toBe(true);
+  });
+  // Prepare and storage-trace requests resolve $book server-side and need the
+  // same binding validation uses, or a repo workflow reads the local book.
+  it('derives the book binding sent with pointer-resolving requests', () => {
+    const ref = { repoPathOrUrl: '/workspace', name: 'handover', docHash: 'c'.repeat(64) };
+    expect(draftBookBinding(deployDraftInitialState)).toBeUndefined();
+    expect(draftBookBinding({ workflowRef: ref } as never)).toEqual({ repoPathOrUrl: '/workspace' });
+    expect(draftBookBinding({ workflowRef: { ...ref, local: true } } as never)).toEqual({ repoPathOrUrl: '/workspace', local: true });
   });
 });

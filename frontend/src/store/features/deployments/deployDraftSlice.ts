@@ -46,6 +46,19 @@ export function draftIsActive(
   );
 }
 
+// The book a draft's $book pointers resolve against, sent with every request
+// that resolves them server-side: the bound repo workflow's book, or the
+// local book for a local workflow (no binding means the local book too).
+export function draftBookBinding(
+  draft: Pick<DeployDraftState, 'workflowRef'>
+): { repoPathOrUrl: string; local?: true } | undefined {
+  const ref = draft.workflowRef;
+  if (!ref) return undefined;
+  return ref.local
+    ? { repoPathOrUrl: ref.repoPathOrUrl, local: true }
+    : { repoPathOrUrl: ref.repoPathOrUrl };
+}
+
 function stepFor(contract: DraftContract) {
   return {
     id: `deploy-${contract.id}`,

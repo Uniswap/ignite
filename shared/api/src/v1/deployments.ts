@@ -515,6 +515,15 @@ export interface StorageSlotChangesRequest {
   // The review simulation's chain snapshot. Omit to retain the prior
   // latest-block behavior for older clients.
   baseBlock?: number;
+  // The workflow the draft is bound to, so $book pointers and book targets
+  // resolve against its repo book instead of the profile-local one.
+  workflow?: BookBinding;
+}
+
+/** Which address book a draft's pointers resolve against. */
+export interface BookBinding {
+  repoPathOrUrl: string;
+  local?: true;
 }
 
 export interface StorageSlotChangesData {
@@ -841,6 +850,10 @@ export const WorkflowRunRequestSchema = z.object({
   resolutions: z.array(ExternalResolutionSchema).max(4096).optional(),
   acknowledgeArtifactDrift: ArtifactDriftAcknowledgementsSchema.optional(),
 }) satisfies z.ZodType<WorkflowRunRequest>;
+export const BookBindingSchema = z.object({
+  repoPathOrUrl: z.string().min(1),
+  local: z.literal(true).optional(),
+}).strict() satisfies z.ZodType<BookBinding>;
 export const WorkflowRunBindingSchema = WorkflowRunRequestSchema.extend({
   docHash: z.string().regex(SHA256_HEX),
 }) satisfies z.ZodType<WorkflowRunBinding>;
@@ -1154,10 +1167,10 @@ export interface ValidateDeploymentData {
 
 // Server-authoritative preview: the client supplies draft plan context, never
 // resolved addresses. Batch B2 supplies the handler and spreads this route.
-export interface PrepareStepRequest { contracts: ContractSource[]; steps: Step[]; stepId: string; chainIds: number[]; signers?: SignerCascade; }
+export interface PrepareStepRequest { contracts: ContractSource[]; steps: Step[]; stepId: string; chainIds: number[]; signers?: SignerCascade; workflow?: BookBinding; }
 export interface PrepareStepData { chains: Record<string, { salt: Hex32; predictedAddress: Hex; initcodeHash: Hex32; notes: string[] }> }
 export const PrepareStepRequestSchema = createRequestSchema<PrepareStepRequest>('PrepareStepRequestSchema')(
-  z.object({ contracts: z.array(ContractSourceSchema).min(1), steps: z.array(StepSchema).min(1), stepId: z.string().min(1), chainIds: z.array(z.number().int().positive()).min(1), signers: SignerCascadeSchema.optional() }).superRefine((request, ctx) => {
+  z.object({ contracts: z.array(ContractSourceSchema).min(1), steps: z.array(StepSchema).min(1), stepId: z.string().min(1), chainIds: z.array(z.number().int().positive()).min(1), signers: SignerCascadeSchema.optional(), workflow: BookBindingSchema.optional() }).superRefine((request, ctx) => {
     const plan = DeploymentPlanSchema.safeParse({ schemaVersion: 1, contracts: request.contracts, steps: request.steps, chains: request.chainIds, signers: request.signers ?? {} });
     if (!plan.success) for (const issue of plan.error.issues) ctx.addIssue({ ...issue, path: issue.path });
     if (!request.steps.some((step) => step.id === request.stepId && step.kind === 'deploy')) ctx.addIssue({ code: 'custom', message: 'stepId must name a deploy step', path: ['stepId'] });
@@ -1376,6 +1389,7 @@ export const StorageSlotChangesRequestSchema =
       chainId: z.number().int().positive(),
       stepId: z.string().min(1),
       baseBlock: z.number().int().nonnegative().optional(),
+      workflow: BookBindingSchema.optional(),
     }).superRefine((request, ctx) => {
       if (!request.plan.chains.includes(request.chainId))
         ctx.addIssue({ code: 'custom', message: 'chainId must be included in plan.chains', path: ['chainId'] });

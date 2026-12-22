@@ -46,6 +46,7 @@ import { WorkflowHttpError, readWorkflowDocument } from './workflows.js';
 import { InstalledWorkflowStore } from '../workflows/InstalledWorkflowStore.js';
 import { LocalWorkflowStore } from '../workflows/LocalWorkflowStore.js';
 import { storageSlotChanges } from '../deployments/validation.js';
+import { resolveBookPointers } from '../addressBook/BookResolver.js';
 import { lookupEventSignature } from '../deployments/eventSignatures.js';
 
 type ProfileSource = { getCurrentProfile(): string };
@@ -90,8 +91,9 @@ export interface DeploymentHandlerDeps {
     chainId: number,
     stepId: string,
     baseBlock?: number,
-    opts?: { profileId?: string },
+    opts?: { profileId?: string; bookBinding?: StorageSlotChangesRequest['workflow'] },
   ) => Promise<StorageSlotChangesData>;
+  resolveBookPointers: typeof resolveBookPointers;
   lookupEventSignature: (topic0: EventSignatureQuery['topic0']) => Promise<string | undefined>;
 }
 
@@ -141,6 +143,7 @@ export function createDeploymentHandlers(
       ((plan, rpcSelection, chainId, stepId, baseBlock, opts) =>
         storageSlotChanges(plan, rpcSelection, chainId, stepId, baseBlock, opts)),
     lookupEventSignature: deps?.lookupEventSignature ?? lookupEventSignature,
+    resolveBookPointers: deps?.resolveBookPointers ?? resolveBookPointers,
   };
   const profileId = async () =>
     (await d.getProfileManager()).getCurrentProfile();
@@ -265,7 +268,7 @@ export function createDeploymentHandlers(
           body.chainId,
           body.stepId,
           body.baseBlock,
-          { profileId: await profileId() },
+          { profileId: await profileId(), ...(body.workflow ? { bookBinding: body.workflow } : {}) },
         );
         return reply.status(200).send({ data });
       } catch (error) {
@@ -300,8 +303,7 @@ export function createDeploymentHandlers(
             'stepId must name a deploy step',
             'POINTER_NOT_CONCRETE'
           );
-        const step = candidate;
-        const plan = {
+        const draftPlan = {
           schemaVersion: 1 as const,
           contracts: body.contracts,
           steps: body.steps,
@@ -309,21 +311,26 @@ export function createDeploymentHandlers(
           signers: body.signers ?? {},
         };
         try {
-          validateDependencies(plan);
+          validateDependencies(draftPlan);
         } catch (error) {
-          throw mapPreparePointerError(error, plan);
+          throw mapPreparePointerError(error, draftPlan);
         }
         for (const chainId of body.chainIds) {
-          if (dynamicDeterministicStepIds(plan, chainId).has(step.id))
+          if (dynamicDeterministicStepIds(draftPlan, chainId).has(candidate.id))
             throw new IgniteError(
-              `Salt for ${step.id} is mined during the run on chain ${chainId}`,
+              `Salt for ${candidate.id} is mined during the run on chain ${chainId}`,
               'POINTER_NOT_CONCRETE',
-              { stepId: step.id, chainId }
+              { stepId: candidate.id, chainId }
             );
         }
         // Freezing the submitted context is deliberately server-authoritative;
         // resolving only a client-provided address map would bypass §3 rules.
-        const frozen = await d.freezeInputs(await profileId(), body.contracts);
+        const profile = await profileId();
+        const frozen = await d.freezeInputs(profile, body.contracts);
+        // $book pointers resolve against the bound workflow's book, the same
+        // way validation resolves them, before any argument is encoded.
+        const plan = (await d.resolveBookPointers(draftPlan, frozen, profile, body.workflow)).plan;
+        const step = plan.steps.find((item) => item.id === candidate.id) as typeof candidate;
         const input = frozen[step.contractId];
         if (!input)
           throw new IgniteError(

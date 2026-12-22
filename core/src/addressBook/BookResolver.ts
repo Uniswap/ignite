@@ -21,7 +21,7 @@ export async function resolveBookPointers(
   plan: DeploymentPlan,
   frozen: FrozenInputs,
   profileId: string,
-  workflow: WorkflowRunBinding | undefined,
+  workflow: Pick<WorkflowRunBinding, 'repoPathOrUrl' | 'local'> | undefined,
   deps: BookResolverDeps = { books: new AddressBookService() },
 ): Promise<{ plan: DeploymentPlan; bookResolutions?: BookResolutions; bookHashes?: Record<string, string> }> {
   if (!containsBook(plan.steps) && !hasBookTarget(plan)) return { plan };
