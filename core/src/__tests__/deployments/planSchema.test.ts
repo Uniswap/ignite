@@ -248,6 +248,13 @@ describe('D5 record compatibility and D6 workflow widening', () => {
         { id: 'b', kind: 'call', target: { kind: 'address', address: owner }, signature: 'setOwner(address)', args: { arg0: owner } },
       ] }).success).toBe(true);
     });
+    it('accepts a raw initcode step and a call to the contract it creates, with no contracts', () => {
+      const proxy = '0x4e59b44847b379578588920cA78FbF26c0B4956C';
+      expect(DeploymentPlanSchema.safeParse({ ...base, steps: [
+        { id: 'factory', kind: 'call', target: { kind: 'address', address: proxy }, create2: { mode: 'create', initcode: '0x6000', inputs: [{ name: '_feeToSetter', type: 'address' }] }, args: { _feeToSetter: owner } },
+        { id: 'pair', kind: 'call', target: { kind: 'step', stepId: 'factory' }, signature: 'createPair(address,address)', args: { arg0: owner, arg1: proxy } },
+      ] }).success).toBe(true);
+    });
     it('still requires a contract when a call targets a step', () => {
       expect(DeploymentPlanSchema.safeParse({ ...base, steps: [{ id: 'a', kind: 'call', target: { kind: 'step', stepId: 'x' } }] }).success).toBe(false);
     });
