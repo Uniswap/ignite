@@ -2,9 +2,11 @@
 import { describe, expect, it } from 'vitest';
 import type { DeploymentPlan } from '@ignite/api';
 import {
+  promotionEntryAddresses,
   promotionApplyRequest,
   promotionNameValid,
   promotionPreviewRequest,
+  promotionRenameError,
 } from '../PromoteWorkflowDialog';
 
 const plan = {
@@ -22,13 +24,13 @@ describe('workflow promotion request builders', () => {
   });
 
   it('builds preview and apply requests for a draft', () => {
-    expect(promotionPreviewRequest('/repo', 'release', { plan })).toEqual({
+    expect(promotionPreviewRequest({ kind: 'repo', repoPathOrUrl: '/repo', name: 'release' }, { plan })).toEqual({
       mode: 'preview',
-      target: { repoPathOrUrl: '/repo', name: 'release' },
+      target: { kind: 'repo', repoPathOrUrl: '/repo', name: 'release' },
       plan,
     });
     expect(
-      promotionApplyRequest('/repo', 'release', { plan }, 'preview-1', {
+      promotionApplyRequest({ kind: 'repo', repoPathOrUrl: '/repo', name: 'release' }, { plan }, 'preview-1', {
         hooks: ['chronicles'],
         overwrite: true,
         tagChoiceBySourceId: { token: 'v1' },
@@ -36,7 +38,7 @@ describe('workflow promotion request builders', () => {
     ).toEqual({
       mode: 'apply',
       previewId: 'preview-1',
-      target: { repoPathOrUrl: '/repo', name: 'release' },
+      target: { kind: 'repo', repoPathOrUrl: '/repo', name: 'release' },
       plan,
       hooks: ['chronicles'],
       overwrite: true,
@@ -47,12 +49,54 @@ describe('workflow promotion request builders', () => {
   it('adds adoption only for a run promotion', () => {
     expect(
       promotionApplyRequest(
-        '/repo',
-        'release',
+        { kind: 'repo', repoPathOrUrl: '/repo', name: 'release' },
         { runId: 'run-1' },
         'preview-1',
         { hooks: [], adopt: true }
       )
     ).toMatchObject({ runId: 'run-1', adoptRunIds: ['run-1'] });
+  });
+
+  it('exposes the exact repo target addresses for conflict disclosure', () => {
+    expect(promotionEntryAddresses({ name: 'owner', address: '0x1111111111111111111111111111111111111111', perChain: { '10': '0x2222222222222222222222222222222222222222' } })).toEqual([
+      { chainId: 'global', address: '0x1111111111111111111111111111111111111111' },
+      { chainId: '10', address: '0x2222222222222222222222222222222222222222' },
+    ]);
+  });
+
+  it('builds a local promotion target', () => {
+    expect(promotionPreviewRequest({ kind: 'local', name: 'release' }, { plan })).toMatchObject({
+      target: { kind: 'local', name: 'release' },
+    });
+  });
+});
+
+describe('promotion rename validation', () => {
+  const referenced = [
+    { name: 'owner', targetEntry: { name: 'owner', address: '0x1111111111111111111111111111111111111111' as const } },
+    { name: 'treasury', targetEntry: { name: 'treasury', address: '0x2222222222222222222222222222222222222222' as const } },
+    { name: 'fresh' },
+  ];
+
+  // Review item: copy-under-new-name had no client-side check, so empty,
+  // invalid and colliding names all round-tripped as 422s.
+  it('rejects empty and malformed names', () => {
+    expect(promotionRenameError('owner', '', referenced, {})).toMatch(/Enter a name/);
+    expect(promotionRenameError('owner', 'Bad Name', referenced, {})).toMatch(/lowercase/);
+    expect(promotionRenameError('owner', '-lead', referenced, {})).toMatch(/lowercase/);
+  });
+
+  it('rejects names that collide with the repo book or another copy', () => {
+    expect(promotionRenameError('owner', 'treasury', referenced, {})).toMatch(/repo book already has/);
+    expect(promotionRenameError('owner', 'fresh', referenced, {})).toMatch(/already being copied/);
+    expect(
+      promotionRenameError('owner', 'owner-2', referenced, {
+        treasury: { action: 'copy-under-new-name', name: 'owner-2' },
+      })
+    ).toMatch(/Another entry/);
+  });
+
+  it('accepts a free, valid name', () => {
+    expect(promotionRenameError('owner', 'owner-2', referenced, {})).toBeUndefined();
   });
 });

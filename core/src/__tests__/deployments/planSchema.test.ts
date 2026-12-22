@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DeploymentPlanSchema, FrozenInputSchema, MAX_RAW_CALL_DATA_BYTES, PrepareStepRequestSchema, RunRecordSchema, RunSummarySchema, ValidateDeploymentRequestSchema, allowedActions } from '@ignite/api';
+import { CREATE2_PROXY_ADDRESS, DeploymentPlanSchema, FrozenInputSchema, MAX_RAW_CALL_DATA_BYTES, PrepareStepRequestSchema, RunRecordSchema, RunSummarySchema, ValidateDeploymentRequestSchema, allowedActions } from '@ignite/api';
 import { renderArtifact } from '../../deployments/artifact.js';
 import fs from 'node:fs';
 
@@ -202,5 +202,29 @@ describe('D5 record compatibility and D6 workflow widening', () => {
     for (const pointer of ['', '/args', '/target/address', '/libraries', '/libraries/src/Lib.sol:Lib', '/value', '/args/bad~2escape']) {
       expect(() => ValidateDeploymentRequestSchema.parse({ ...base, workflow: { ...workflow, resolutions: [{ stepId: 's1', path: pointer, chainId: 31337, address, source: 'manual' }] } })).toThrow();
     }
+  });
+
+  describe('create2 call steps', () => {
+    const base = { id: 'v2', kind: 'call' as const, target: { kind: 'address' as const, address: CREATE2_PROXY_ADDRESS }, create2: { salt: `0x${'00'.repeat(32)}`, initcode: '0x6000', inputs: [{ name: 'feeToSetter', type: 'address' }] }, args: { feeToSetter: '0x1111111111111111111111111111111111111111' } };
+    const contract = { id: 'c', repoPathOrUrl: '/repo', frameworkId: 'foundry', artifactPath: 'C.json', contractName: 'C', sourcePath: 'src/C.sol' };
+    const parse = (step: unknown) => DeploymentPlanSchema.safeParse({ schemaVersion: 1, contracts: [contract], steps: [step], chains: [1], signers: {} });
+
+    it('accepts a create2 call to the CREATE2 proxy', () => {
+      expect(parse(base).success).toBe(true);
+    });
+
+    it('rejects create2 alongside data or a signature', () => {
+      expect(parse({ ...base, data: '0x6000' }).success).toBe(false);
+      expect(parse({ ...base, signature: 'f()' }).success).toBe(false);
+    });
+
+    it('rejects a create2 call to any other target', () => {
+      expect(parse({ ...base, target: { kind: 'address', address: '0x2222222222222222222222222222222222222222' } }).success).toBe(false);
+      expect(parse({ ...base, target: { kind: 'step', stepId: 'x' } }).success).toBe(false);
+    });
+
+    it('rejects args that are not create2 inputs', () => {
+      expect(parse({ ...base, args: { owner: '0x1111111111111111111111111111111111111111' } }).success).toBe(false);
+    });
   });
 });

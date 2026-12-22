@@ -172,6 +172,7 @@ function stepFromDraft(
       ...(step.signature ? { signature: step.signature } : {}),
       ...(step.payable ? { payable: true } : {}),
       ...(step.data ? { data: step.data } : {}),
+      ...(step.create2 ? { create2: step.create2 } : {}),
       ...common,
     };
   }
@@ -191,6 +192,16 @@ function deployStepFromDraft(
     strategyField = {
       strategy: {
         kind: 'create2',
+        salt: strategy.salt,
+        ...(strategy.saltPerChain ? { saltPerChain: { ...strategy.saltPerChain } } : {}),
+        ...(extras.acknowledged ? { acknowledgeDeployed: { ...extras.acknowledged } } : {}),
+      },
+    };
+  } else if (strategy?.kind === 'create3') {
+    if (!strategy.salt) throw new Error(`Create3 step ${step.id} needs a salt`);
+    strategyField = {
+      strategy: {
+        kind: 'create3',
         salt: strategy.salt,
         ...(strategy.saltPerChain ? { saltPerChain: { ...strategy.saltPerChain } } : {}),
         ...(extras.acknowledged ? { acknowledgeDeployed: { ...extras.acknowledged } } : {}),

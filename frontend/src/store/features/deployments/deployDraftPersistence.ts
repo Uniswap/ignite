@@ -2,9 +2,11 @@ import { z } from 'zod';
 import {
   CallTargetSchema,
   ContractSourceSchema,
+  Create3SaltProtectionSchema,
   Hex32Schema,
   LibraryBindingSchema,
   RawCallDataSchema,
+  Create2CallDataSchema,
   SignerCascadeSchema,
   ExternalResolutionSchema,
   makeWorkflowDocumentSchema,
@@ -55,6 +57,7 @@ const DraftCallStepSchema = z.object({
   signature: z.string().optional(),
   payable: z.boolean().optional(),
   data: RawCallDataSchema.optional(),
+  create2: Create2CallDataSchema.optional(),
   args: z.record(z.string(), z.unknown()).optional(),
   argsPerChain: z
     .record(z.string(), z.record(z.string(), z.unknown()))
@@ -75,6 +78,14 @@ const DraftDeployExtrasSchema = z.object({
       kind: z.literal('create2'),
       salt: Hex32Schema.optional(),
       saltPerChain: z.record(z.string(), Hex32Schema).optional(),
+    }),
+    z.object({
+      kind: z.literal('create3'),
+      salt: Hex32Schema.optional(),
+      saltPerChain: z.record(z.string(), Hex32Schema).optional(),
+      saltSource: z.enum(['own', 'mine']).optional(),
+      prefix: z.string().optional(),
+      protection: Create3SaltProtectionSchema.optional(),
     }),
     z.object({
       kind: z.literal('plugin'),
@@ -129,6 +140,7 @@ const PersistedDraftSchema = z.object({
     .object({
       repoPathOrUrl: z.string(),
       name: z.string(),
+      local: z.literal(true).optional(),
       baseDocHash: z.string(),
       docHash: z.string(),
     })

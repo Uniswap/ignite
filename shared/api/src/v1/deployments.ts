@@ -31,6 +31,14 @@ export const CREATE2_PROXY_RUNTIME_CODE =
   '0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf3' as const;
 export const CREATE2_PROXY_RUNTIME_HASH =
   '0x2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989' as const;
+// CreateX factory (pcaversaccio/createx), same address on every chain it is
+// deployed to. The runtime hash is the one the CreateX README publishes.
+export const CREATEX_ADDRESS = '0xba5Ed099633D3B313e4D5F7bdc1305d3c28ba5Ed' as const;
+export const CREATEX_RUNTIME_HASH =
+  '0xbd8a7ea8cfca7b4e5f5041d7d4b17bc317c5ce42cfbc42066a00cf26b43eb53f' as const;
+// Built-in deployment-type plugin that mines CreateX CREATE3 salts. It is a
+// salt source for the create3 strategy, not a CREATE2 deployment type.
+export const CREATE3_SALT_MINER_PLUGIN_ID = 'create3-saltmill' as const;
 export const CREATE2_PROXY_DEPLOYER_ADDRESS =
   '0x3fab184622dc19b6109349b94811493bf2a45362' as const;
 export const CREATE2_PROXY_PRESIGNED_DEPLOYMENT_TX =
@@ -101,6 +109,9 @@ export interface DeployStep {
 }
 
 export interface ValueRef { $ref: { kind: 'step'; stepId: string } }
+export interface BookPointer { $book: { name: string } }
+export interface BookResolution { stepId: string; argPath: string; entry: string; address: Hex; source: 'local' | 'repo'; bookHash: string }
+export type BookResolutions = Record<string, BookResolution[]>;
 export interface EncodedCallValue { $encode: { contractId: string; fn: string; args?: ArgValues } }
 export interface WrapsRef { stepId: string; contractTypePluginId: string }
 export type LibraryBinding = { kind: 'address'; address: Hex } | { kind: 'step'; stepId: string };
@@ -108,15 +119,25 @@ export type AckMap = Record<string, { predictedAddress: Hex; initcodeHash: Hex32
 export type DeployStrategy =
   | { kind: 'create' }
   | { kind: 'create2'; salt: Hex32; saltPerChain?: Record<string, Hex32>; acknowledgeDeployed?: AckMap }
+  | { kind: 'create3'; salt: Hex32; saltPerChain?: Record<string, Hex32>; acknowledgeDeployed?: AckMap }
   | { kind: 'plugin'; pluginId: string; params?: Record<string, unknown>; salt?: Hex32; saltPerChain?: Record<string, Hex32>; prepared?: Record<string, { initcodeHash: Hex32; predictedAddress: Hex }>; acknowledgeDeployed?: AckMap };
 export type CallTarget = { kind: 'step'; stepId: string } | { kind: 'address'; address: Hex };
 export interface CallStep {
   id: string; kind: 'call'; target: CallTarget; targetPerChain?: Record<string, CallTarget>;
   signature?: string; payable?: boolean; args?: ArgValues; argsPerChain?: Record<string, Partial<ArgValues>>;
   data?: Hex;
+  create2?: Create2CallData;
   value?: string; valuePerChain?: Record<string, string>; gasOverrides?: GasOverrides;
   gasOverridesPerChain?: Record<string, Partial<GasOverrides>>; signerOverride?: SignerCascade;
 }
+// A call to the CREATE2 proxy built from fixed initcode, for contracts that
+// must deploy from exact legacy bytes rather than a source build. The step's
+// `args` (and `argsPerChain`) fill `inputs` and are ABI-encoded after the
+// initcode, so constructor arguments can be per-chain values, $book pointers
+// or $ref pointers. The created address is predicted and recorded on the
+// step, so later steps can $ref it like any deploy step. `abi` describes the
+// created contract so later call steps can target this step by function.
+export interface Create2CallData { salt: Hex32; initcode: Hex; inputs?: Array<{ name: string; type: string }>; abi?: unknown[] }
 export type Step = DeployStep | CallStep;
 
 export interface DeploymentPlan {
@@ -139,6 +160,7 @@ export const ValueRefSchema = z.object({ $ref: z.object({ kind: z.literal('step'
 export function isValueRef(value: unknown): value is ValueRef {
   return ValueRefSchema.safeParse(value).success;
 }
+export const BookPointerSchema = z.object({ $book: z.object({ name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/) }).strict() }).strict() satisfies z.ZodType<BookPointer>;
 
 export const ArgValuesSchema = z.record(z.string(), z.unknown());
 // Wire-level shape guard only (nested parens/brackets allowed for tuple and
@@ -218,6 +240,7 @@ const AckMapSchema = z.record(ChainIdKeySchema, z.object({ predictedAddress: Add
 export const DeployStrategySchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('create') }),
   z.object({ kind: z.literal('create2'), salt: Hex32Schema, saltPerChain: z.record(ChainIdKeySchema, Hex32Schema).optional(), acknowledgeDeployed: AckMapSchema.optional() }),
+  z.object({ kind: z.literal('create3'), salt: Hex32Schema, saltPerChain: z.record(ChainIdKeySchema, Hex32Schema).optional(), acknowledgeDeployed: AckMapSchema.optional() }),
   z.object({ kind: z.literal('plugin'), pluginId: z.string().min(1), params: z.record(z.string(), z.unknown()).optional(), salt: Hex32Schema.optional(), saltPerChain: z.record(ChainIdKeySchema, Hex32Schema).optional(), prepared: z.record(ChainIdKeySchema, z.object({ initcodeHash: Hex32Schema, predictedAddress: AddressSchema })).optional(), acknowledgeDeployed: AckMapSchema.optional() }),
 ]) satisfies z.ZodType<DeployStrategy>;
 export const CallTargetSchema = z.discriminatedUnion('kind', [
@@ -261,13 +284,39 @@ export function rawCallDataIssues(step: { data?: unknown } & Partial<Record<(typ
     if (step[field] !== undefined) ctx.addIssue({ code: 'custom', message: `data is mutually exclusive with ${field}`, path: [field] });
 }
 
+export const Create2CallDataSchema = z.object({
+  salt: Hex32Schema,
+  initcode: RawCallDataSchema,
+  inputs: z.array(z.object({ name: z.string().min(1), type: z.string().min(1) }).strict()).max(32).optional(),
+  // ABI of the created contract, for calls that target this step.
+  abi: z.array(z.unknown()).max(512).optional(),
+}).strict() satisfies z.ZodType<Create2CallData>;
+// A create2 call's own initcode replaces data and signature. args stay
+// allowed: they fill create2.inputs.
+export const CREATE2_CALL_EXCLUSIVE_FIELDS = ['data', 'signature', 'payable'] as const;
+export function create2CallIssues(step: { create2?: Create2CallData; target?: CallTarget; targetPerChain?: Record<string, CallTarget>; args?: ArgValues; argsPerChain?: Record<string, Partial<ArgValues>> } & Partial<Record<(typeof CREATE2_CALL_EXCLUSIVE_FIELDS)[number], unknown>>, ctx: z.RefinementCtx): void {
+  if (step.create2 === undefined) return;
+  for (const field of CREATE2_CALL_EXCLUSIVE_FIELDS)
+    if (step[field] !== undefined) ctx.addIssue({ code: 'custom', message: `create2 is mutually exclusive with ${field}`, path: [field] });
+  const proxy = CREATE2_PROXY_ADDRESS.toLowerCase();
+  const targets = [step.target, ...Object.values(step.targetPerChain ?? {})];
+  if (targets.some((target) => !target || target.kind !== 'address' || target.address.toLowerCase() !== proxy))
+    ctx.addIssue({ code: 'custom', message: `create2 calls must target the CREATE2 proxy ${CREATE2_PROXY_ADDRESS}`, path: ['target'] });
+  const names = new Set((step.create2.inputs ?? []).map((input) => input.name));
+  if (names.size !== (step.create2.inputs ?? []).length) ctx.addIssue({ code: 'custom', message: 'create2 input names must be unique', path: ['create2', 'inputs'] });
+  for (const values of [step.args, ...Object.values(step.argsPerChain ?? {})])
+    for (const key of Object.keys(values ?? {}))
+      if (!names.has(key)) ctx.addIssue({ code: 'custom', message: `argument ${key} is not a create2 input`, path: ['args', key] });
+}
+
 export const CallStepSchema = z.object({
   id: z.string().min(1), kind: z.literal('call'), target: CallTargetSchema,
   targetPerChain: z.record(ChainIdKeySchema, CallTargetSchema).optional(), signature: z.string().min(1).optional(), payable: z.boolean().optional(),
-  args: ArgValuesSchema.optional(), argsPerChain: z.record(ChainIdKeySchema, ArgValuesSchema).optional(), data: RawCallDataSchema.optional(), value: DecimalStringSchema.optional(), valuePerChain: z.record(ChainIdKeySchema, DecimalStringSchema).optional(),
+  args: ArgValuesSchema.optional(), argsPerChain: z.record(ChainIdKeySchema, ArgValuesSchema).optional(), data: RawCallDataSchema.optional(), create2: Create2CallDataSchema.optional(), value: DecimalStringSchema.optional(), valuePerChain: z.record(ChainIdKeySchema, DecimalStringSchema).optional(),
   gasOverrides: GasOverridesSchema.optional(), gasOverridesPerChain: z.record(ChainIdKeySchema, GasOverridesSchema.partial()).optional(), signerOverride: SignerCascadeSchema.optional(),
 }).superRefine((step, ctx) => {
   rawCallDataIssues(step, ctx);
+  create2CallIssues(step, ctx);
   if ((step.value !== undefined || step.valuePerChain !== undefined) && step.signature !== undefined && step.payable !== true)
     ctx.addIssue({ code: 'custom', message: 'call value requires payable: true when signature is present', path: ['payable'] });
 }) satisfies z.ZodType<CallStep>;
@@ -292,12 +341,23 @@ export const DeploymentPlanSchema = createRequestSchema<DeploymentPlan>(
     if (duplicate(plan.steps.map((step) => step.id))) ctx.addIssue({ code: 'custom', message: 'step ids must be unique', path: ['steps'] });
     if (new Set(plan.chains).size !== plan.chains.length) ctx.addIssue({ code: 'custom', message: 'chains must be unique', path: ['chains'] });
     const ids = new Set(plan.contracts.map((contract) => contract.id));
-    const deployIds = new Set(plan.steps.filter((step): step is DeployStep => step.kind === 'deploy').map((step) => step.id));
+    // A create2 call creates a contract too, so it can be pointed at and called.
+    const deployIds = new Set(plan.steps.filter((step) => step.kind === 'deploy' || step.create2 !== undefined).map((step) => step.id));
     const checkDeployId = (stepId: string, path: (string | number)[]) => { if (!deployIds.has(stepId)) ctx.addIssue({ code: 'custom', message: 'pointer, target, and library stepIds must name deploy steps', path }); };
     const visitRefs = (value: unknown, path: (string | number)[]) => {
       if (isValueRef(value)) { checkDeployId(value.$ref.stepId, path); return; }
       if (Array.isArray(value)) value.forEach((entry, index) => visitRefs(entry, [...path, index]));
       else if (value && typeof value === 'object') Object.entries(value as Record<string, unknown>).forEach(([key, entry]) => visitRefs(entry, [...path, key]));
+    };
+    const visitBooks = (value: unknown, path: (string | number)[], allowed: boolean): void => {
+      if (value && typeof value === 'object' && !Array.isArray(value) && '$book' in (value as Record<string, unknown>)) {
+        if (!allowed) { ctx.addIssue({ code: 'custom', message: '$book is only valid inside step args', path }); return; }
+        if (!BookPointerSchema.safeParse(value).success)
+          ctx.addIssue({ code: 'custom', message: '$book value is malformed', path });
+        return;
+      }
+      if (Array.isArray(value)) value.forEach((entry, childIndex) => visitBooks(entry, [...path, childIndex], allowed));
+      else if (value && typeof value === 'object') Object.entries(value as Record<string, unknown>).forEach(([key, entry]) => visitBooks(entry, [...path, key], allowed));
     };
     // Fail-closed: anything carrying an `$encode` key must fully parse, so a
     // malformed marker cannot slip through as an ordinary object.
@@ -323,6 +383,8 @@ export const DeploymentPlanSchema = createRequestSchema<DeploymentPlan>(
         // synthesis spec knows the `_data` position) and lives in core
         // validation, not here.
         visitRefs(step.args, ['steps', index, 'args']); visitRefs(step.argsPerChain, ['steps', index, 'argsPerChain']);
+        visitBooks(step.args, ['steps', index, 'args'], true); visitBooks(step.argsPerChain, ['steps', index, 'argsPerChain'], true);
+        visitBooks(step.libraries, ['steps', index, 'libraries'], false); visitBooks(step.librariesPerChain, ['steps', index, 'librariesPerChain'], false);
         visitEncodes(step.args, ['steps', index, 'args'], true); visitEncodes(step.argsPerChain, ['steps', index, 'argsPerChain'], true);
         if (step.strategy?.kind === 'plugin') visitEncodes(step.strategy.params, ['steps', index, 'strategy', 'params'], false);
         Object.entries(step.libraries ?? {}).forEach(([key, binding]) => { if (binding.kind === 'step') checkDeployId(binding.stepId, ['steps', index, 'libraries', key]); });
@@ -331,6 +393,8 @@ export const DeploymentPlanSchema = createRequestSchema<DeploymentPlan>(
         if (step.target.kind === 'step') checkDeployId(step.target.stepId, ['steps', index, 'target']);
         Object.entries(step.targetPerChain ?? {}).forEach(([chainId, target]) => { if (target.kind === 'step') checkDeployId(target.stepId, ['steps', index, 'targetPerChain', chainId]); });
         visitRefs(step.args, ['steps', index, 'args']); visitRefs(step.argsPerChain, ['steps', index, 'argsPerChain']);
+        visitBooks(step.args, ['steps', index, 'args'], true); visitBooks(step.argsPerChain, ['steps', index, 'argsPerChain'], true);
+        visitBooks(step.target, ['steps', index, 'target'], false); visitBooks(step.targetPerChain, ['steps', index, 'targetPerChain'], false);
         visitEncodes(step.args, ['steps', index, 'args'], true); visitEncodes(step.argsPerChain, ['steps', index, 'argsPerChain'], true);
       }
     });
@@ -368,6 +432,7 @@ export type PauseReason =
   | "rpc-binding-changed"
   | 'pointer-unresolved'
   | 'create2-collision'
+  | 'create3-collision'
   | 'created-code-missing';
 export type RunStatus =
   | "running"
@@ -457,6 +522,59 @@ export interface ValidationItem {
   details?: Record<string, unknown>;
 }
 
+export interface SimulatedLog {
+  address: Hex;
+  topics: Hex[];
+  data: Hex;
+}
+
+export interface SimulationStepResult {
+  gasUsed?: string;
+  status: 'ok' | 'reverted' | 'skipped-existing' | 'unestimable';
+  reason?: string;
+  // An absent field means the estimate-only tier was used. Simulating tiers
+  // always include it, including when no events were emitted.
+  logs?: SimulatedLog[];
+}
+
+export interface SimulationDetails {
+  tier: 'simulateV1' | 'fork' | 'estimate';
+  baseBlock?: number;
+  perStep: Record<string, SimulationStepResult>;
+  warnings: string[];
+  fallthrough: string[];
+  probes?: Record<string, Hex>;
+}
+
+export interface StorageSlotChange {
+  slot: Hex32;
+  before: Hex32;
+  after: Hex32;
+}
+
+export interface StorageSlotChangesRequest {
+  plan: DeploymentPlan;
+  rpcSelection: RpcSelection;
+  chainId: number;
+  stepId: string;
+  // The review simulation's chain snapshot. Omit to retain the prior
+  // latest-block behavior for older clients.
+  baseBlock?: number;
+}
+
+export interface StorageSlotChangesData {
+  target?: Hex;
+  storage: Record<string, StorageSlotChange[]>;
+}
+
+export interface EventSignatureQuery {
+  topic0: Hex32;
+}
+
+export interface EventSignatureData {
+  signature?: string;
+}
+
 export interface ChainChecklist {
   rpc: ValidationItem;
   signers: ValidationItem;
@@ -495,6 +613,7 @@ export type ArtifactDriftAcknowledgements = Record<string, { expected: string; a
 export interface WorkflowRunRequest {
   repoPathOrUrl: string;
   name: string;
+  local?: true;
   hooks: string[];
   resolutions?: ExternalResolution[];
   acknowledgeArtifactDrift?: ArtifactDriftAcknowledgements;
@@ -601,6 +720,7 @@ export interface RunRecord {
   status: RunStatus;
   simulationTiers?: Record<string, 'simulateV1' | 'fork' | 'estimate'>;
   workflow?: WorkflowRunBinding;
+  bookResolutions?: BookResolutions;
   hookRuns?: Record<string, HookRunRecord>;
   repoArtifact?: RepoArtifactOutcome;
 }
@@ -638,6 +758,7 @@ export const PauseReasonSchema = z.enum([
   "rpc-binding-changed",
   'pointer-unresolved',
   'create2-collision',
+  'create3-collision',
   'created-code-missing',
 ]) satisfies z.ZodType<PauseReason>;
 export const RunStatusSchema = z.enum([
@@ -756,6 +877,7 @@ export const ArtifactDriftAcknowledgementsSchema = z.record(z.string().min(1), z
 export const WorkflowRunRequestSchema = z.object({
   repoPathOrUrl: z.string().min(1),
   name: z.string().min(1),
+  local: z.literal(true).optional(),
   hooks: z.array(z.string().min(1)).max(16),
   resolutions: z.array(ExternalResolutionSchema).max(4096).optional(),
   acknowledgeArtifactDrift: ArtifactDriftAcknowledgementsSchema.optional(),
@@ -867,6 +989,7 @@ export const RunRecordSchema = z.object({
   status: RunStatusSchema,
   simulationTiers: z.record(ChainIdKeySchema, z.enum(['simulateV1', 'fork', 'estimate'])).optional(),
   workflow: WorkflowRunBindingSchema.optional(),
+  bookResolutions: z.record(ChainIdKeySchema, z.array(z.object({ stepId: z.string().min(1), argPath: z.string().min(1), entry: z.string().min(1), address: AddressSchema, source: z.enum(['local', 'repo']), bookHash: z.string().regex(SHA256_HEX) }).strict())).optional(),
   hookRuns: z.record(z.string().min(1), HookRunRecordSchema).optional(),
   repoArtifact: RepoArtifactOutcomeSchema.optional(),
 }) satisfies z.ZodType<RunRecord>;
@@ -942,6 +1065,9 @@ const NEEDS_REVIEW_UNKNOWN_HASH_ACTIONS: ResolveAction[] = [
 export function allowedActions(ctx: PauseContext): ResolveAction[] {
   if (ctx.reason === 'pointer-unresolved') return PRE_SUBMISSION_ACTIONS;
   if (ctx.reason === 'create2-collision') return ['accept-deployed', 'retry', 'skip', 'abort-lane'];
+  // Code at a CREATE3 address says nothing about which contract is there, so
+  // it can never be accepted as this step's deployment.
+  if (ctx.reason === 'create3-collision') return ['retry', 'skip', 'abort-lane'];
   if (ctx.reason === 'created-code-missing') return ['recheck', 'abort-lane'];
   if (ctx.reason === "revert") return REVERT_ACTIONS;
   if (ctx.reason === "receipt-timeout") {
@@ -1062,15 +1188,17 @@ export interface ValidateDeploymentData {
   chains: Record<string, ChainChecklist>;
   run?: ValidationReport['run'];
   frozenCandidates?: FrozenInputs;
+  bookResolutions?: BookResolutions;
+  bookHashes?: Record<string, string>;
 }
 
 // Server-authoritative preview: the client supplies draft plan context, never
 // resolved addresses. Batch B2 supplies the handler and spreads this route.
-export interface PrepareStepRequest { contracts: ContractSource[]; steps: Step[]; stepId: string; chainIds: number[]; }
+export interface PrepareStepRequest { contracts: ContractSource[]; steps: Step[]; stepId: string; chainIds: number[]; signers?: SignerCascade; }
 export interface PrepareStepData { chains: Record<string, { salt: Hex32; predictedAddress: Hex; initcodeHash: Hex32; notes: string[] }> }
 export const PrepareStepRequestSchema = createRequestSchema<PrepareStepRequest>('PrepareStepRequestSchema')(
-  z.object({ contracts: z.array(ContractSourceSchema).min(1), steps: z.array(StepSchema).min(1), stepId: z.string().min(1), chainIds: z.array(z.number().int().positive()).min(1) }).superRefine((request, ctx) => {
-    const plan = DeploymentPlanSchema.safeParse({ schemaVersion: 1, contracts: request.contracts, steps: request.steps, chains: request.chainIds, signers: {} });
+  z.object({ contracts: z.array(ContractSourceSchema).min(1), steps: z.array(StepSchema).min(1), stepId: z.string().min(1), chainIds: z.array(z.number().int().positive()).min(1), signers: SignerCascadeSchema.optional() }).superRefine((request, ctx) => {
+    const plan = DeploymentPlanSchema.safeParse({ schemaVersion: 1, contracts: request.contracts, steps: request.steps, chains: request.chainIds, signers: request.signers ?? {} });
     if (!plan.success) for (const issue of plan.error.issues) ctx.addIssue({ ...issue, path: issue.path });
     if (!request.steps.some((step) => step.id === request.stepId && step.kind === 'deploy')) ctx.addIssue({ code: 'custom', message: 'stepId must name a deploy step', path: ['stepId'] });
   }),
@@ -1128,6 +1256,9 @@ export const PointerSuggestionResponseSchema = createApiResponseSchema<PointerSu
 );
 
 export interface CreateRunRequest extends ValidateDeploymentRequest {
+  // Book hashes from the reviewed validation. Launch re-reads every book and
+  // rejects with BOOK_OUT_OF_SYNC if one changed since review.
+  expectedBookHash?: Record<string, string>;
   name?: string;
   idempotencyKey: string;
 }
@@ -1222,7 +1353,7 @@ export interface DeploymentArtifact {
         signerAddress?: string;
         address?: Hex;
         unresolvedTx?: { txHash?: Hex; note?: string };
-        strategy?: { kind: 'create' | 'create2' | 'plugin'; pluginId?: string; salt?: Hex32; predictedAddress?: Hex; notes?: string[] };
+        strategy?: { kind: 'create' | 'create2' | 'create3' | 'plugin'; pluginId?: string; salt?: Hex32; predictedAddress?: Hex; notes?: string[] };
         libraries?: Array<{ key: string; address: Hex; source: 'literal' | { stepId: string } }>;
         call?: { target: Hex; targetSource: 'literal' | { stepId: string }; signature?: string };
         pointers?: Array<{ path: string; stepId: string; address: Hex; source?: 'step' | 'suggestion' | 'manual'; via?: string }>;
@@ -1270,7 +1401,46 @@ export const ValidateDeploymentResponseSchema =
       chains: z.record(ChainIdKeySchema, ChainChecklistSchema),
       run: ValidationReportSchema.shape.run,
       frozenCandidates: z.record(z.string(), FrozenInputSchema).optional(),
+      bookResolutions: z.record(ChainIdKeySchema, z.array(z.object({ stepId: z.string().min(1), argPath: z.string().min(1), entry: z.string().min(1), address: AddressSchema, source: z.enum(['local', 'repo']), bookHash: z.string().regex(SHA256_HEX) }).strict())).optional(),
+      bookHashes: z.record(z.string().min(1), z.string().regex(SHA256_HEX)).optional(),
     }),
+  );
+
+export const StorageSlotChangesRequestSchema =
+  createRequestSchema<StorageSlotChangesRequest>(
+    'StorageSlotChangesRequestSchema',
+  )(
+    z.object({
+      plan: DeploymentPlanSchema,
+      rpcSelection: RpcSelectionSchema,
+      chainId: z.number().int().positive(),
+      stepId: z.string().min(1),
+      baseBlock: z.number().int().nonnegative().optional(),
+    }).superRefine((request, ctx) => {
+      if (!request.plan.chains.includes(request.chainId))
+        ctx.addIssue({ code: 'custom', message: 'chainId must be included in plan.chains', path: ['chainId'] });
+      if (!request.plan.steps.some((step) => step.id === request.stepId))
+        ctx.addIssue({ code: 'custom', message: 'stepId must name a plan step', path: ['stepId'] });
+    }),
+  );
+
+export const StorageSlotChangesResponseSchema =
+  createApiResponseSchema<StorageSlotChangesData>(
+    'StorageSlotChangesResponseSchema',
+  )(
+    z.object({
+      target: AddressSchema.optional(),
+      storage: z.record(
+        z.string().regex(HEX_ADDRESS),
+        z.array(z.object({ slot: Hex32Schema, before: Hex32Schema, after: Hex32Schema })),
+      ),
+    }),
+  );
+
+export const EventSignatureQuerySchema = z.object({ topic0: Hex32Schema });
+export const EventSignatureResponseSchema =
+  createApiResponseSchema<EventSignatureData>('EventSignatureResponseSchema')(
+    z.object({ signature: z.string().min(1).optional() }),
   );
 
 export const CreateRunRequestSchema = createRequestSchema<CreateRunRequest>(
@@ -1281,6 +1451,7 @@ export const CreateRunRequestSchema = createRequestSchema<CreateRunRequest>(
     rpcSelection: RpcSelectionSchema,
     explorerSelection: DeploymentExplorerSelectionSchema.optional(),
     workflow: WorkflowRunRequestSchema.optional(),
+    expectedBookHash: z.record(z.string().min(1), z.string().regex(SHA256_HEX)).optional(),
     name: z.string().min(1).optional(),
     idempotencyKey: z.string().min(1),
   }),
@@ -1398,7 +1569,7 @@ export const DeploymentArtifactSchema = z.object({
           unresolvedTx: z
             .object({ txHash: HexSchema.optional(), note: z.string().optional() })
             .optional(),
-          strategy: z.object({ kind: z.enum(['create', 'create2', 'plugin']), pluginId: z.string().min(1).optional(), salt: Hex32Schema.optional(), predictedAddress: AddressSchema.optional(), notes: z.array(z.string().max(256)).max(8).optional() }).optional(),
+          strategy: z.object({ kind: z.enum(['create', 'create2', 'create3', 'plugin']), pluginId: z.string().min(1).optional(), salt: Hex32Schema.optional(), predictedAddress: AddressSchema.optional(), notes: z.array(z.string().max(256)).max(8).optional() }).optional(),
           libraries: z.array(z.object({ key: z.string().min(1), address: AddressSchema, source: z.union([z.literal('literal'), z.object({ stepId: z.string().min(1) })]) })).optional(),
           call: z.object({ target: AddressSchema, targetSource: z.union([z.literal('literal'), z.object({ stepId: z.string().min(1) })]), signature: z.string().min(1).optional() }).optional(),
           pointers: z.array(z.object({ path: z.string().min(1), stepId: z.string().min(1), address: AddressSchema, source: z.enum(['step', 'suggestion', 'manual']).optional(), via: z.string().max(256).optional() })).optional(),
@@ -1439,6 +1610,24 @@ export const deploymentRoutes = {
       tags: ["deployments"],
       body: ValidateDeploymentRequestSchema,
       response: { 200: ValidateDeploymentResponseSchema },
+    },
+  },
+  getStorageSlotChanges: {
+    method: 'POST' as const,
+    path: `${V1_BASE_PATH}/deployments/storage-slot-changes`,
+    schema: {
+      tags: ['deployments'],
+      body: StorageSlotChangesRequestSchema,
+      response: { 200: StorageSlotChangesResponseSchema },
+    },
+  },
+  lookupEventSignature: {
+    method: 'GET' as const,
+    path: `${V1_BASE_PATH}/deployments/event-signature`,
+    querystring: EventSignatureQuerySchema,
+    schema: {
+      tags: ['deployments'],
+      response: { 200: EventSignatureResponseSchema },
     },
   },
   createDeploymentRun: {

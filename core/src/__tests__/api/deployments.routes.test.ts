@@ -107,6 +107,23 @@ describe('deployment route handlers', () => {
     });
   });
 
+  it('prepares a create3 preview from the submitted signer', async () => {
+    const handlers = createDeploymentHandlers({
+      engine: { launch: vi.fn(), resolveLane: vi.fn(), resume: vi.fn(), abort: vi.fn() } as never,
+      getProfileManager: async () => ({ getCurrentProfile: () => 'one' }),
+      freezeInputs: vi.fn(async () => frozen as never),
+    });
+    const signer = '0x2179a60856E37dfeAacA0ab043B931fE224b27B6' as Hex;
+    const salt = '0x2179a60856e37dfeaaca0ab043b931fe224b27b6008dcec3df9aa80101000000' as Hex;
+    const withSigner = reply();
+    await handlers.prepareDeploymentStep(request({ ...prepareBody({ kind: 'create3', salt }), signers: { global: { pluginId: 'p', accountId: 'a', address: signer } } }) as never, withSigner);
+    expect(withSigner.statusCode).toBe(200);
+    expect((withSigner.body as { data: { chains: Record<string, { predictedAddress: string }> } }).data.chains['1'].predictedAddress).toBe('0x00000000658BB5363E5Fba7cA0b86AF6557B50cB');
+    const withoutSigner = reply();
+    await handlers.prepareDeploymentStep(request(prepareBody({ kind: 'create3', salt })) as never, withoutSigner);
+    expect(withoutSigner.statusCode).not.toBe(200);
+  });
+
   it('uses plugin preparation but rejects plugin-controlled address math', async () => {
     const salt = `0x${'22'.repeat(32)}` as Hex;
     const prepare = vi.fn(async () => ({
@@ -358,5 +375,53 @@ describe('deployment route handlers', () => {
       res
     );
     expect(res.statusCode).toBe(404);
+  });
+
+  it('returns an on-demand storage trace for the requested chain step', async () => {
+    const storageSlotChanges = vi.fn(async () => ({
+      target: '0x0000000000000000000000000000000000000002' as Hex,
+      storage: { '0x0000000000000000000000000000000000000002': [] },
+    }));
+    const handlers = createDeploymentHandlers({
+      engine: { launch: vi.fn(), resolveLane: vi.fn(), resume: vi.fn(), abort: vi.fn() } as never,
+      getProfileManager: async () => ({ getCurrentProfile: () => 'one' }),
+      storageSlotChanges,
+    });
+    const res = reply();
+    await handlers.getStorageSlotChanges(request({ plan, rpcSelection: { '1': 'rpc' }, chainId: 1, stepId: 's', baseBlock: 123 }) as never, res);
+    expect(res.statusCode).toBe(200);
+    expect(storageSlotChanges).toHaveBeenCalledWith(plan, { '1': 'rpc' }, 1, 's', 123, { profileId: 'one' });
+  });
+
+  it('rejects a second concurrent storage trace while the first is running', async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const handlers = createDeploymentHandlers({
+      engine: { launch: vi.fn(), resolveLane: vi.fn(), resume: vi.fn(), abort: vi.fn() } as never,
+      getProfileManager: async () => ({ getCurrentProfile: () => 'one' }),
+      storageSlotChanges: vi.fn(async () => { await pending; return { storage: {} }; }),
+    });
+    const body = { plan, rpcSelection: { '1': 'rpc' }, chainId: 1, stepId: 's' };
+    const first = handlers.getStorageSlotChanges(request(body) as never, reply());
+    await Promise.resolve();
+    const secondReply = reply();
+    await handlers.getStorageSlotChanges(request(body) as never, secondReply);
+    expect(secondReply.statusCode).toBe(409);
+    expect(secondReply.body).toMatchObject({ code: ErrorCodes.DEPLOYMENT_STORAGE_TRACE_BUSY });
+    finish();
+    await first;
+  });
+
+  it('returns a cached event signature lookup result', async () => {
+    const handlers = createDeploymentHandlers({
+      engine: { launch: vi.fn(), resolveLane: vi.fn(), resume: vi.fn(), abort: vi.fn() } as never,
+      getProfileManager: async () => ({ getCurrentProfile: () => 'one' }),
+      lookupEventSignature: vi.fn(async () => 'Ping(uint256)'),
+    });
+    const res = reply();
+    const topic0 = `0x${'11'.repeat(32)}`;
+    await handlers.lookupEventSignature(request(undefined, undefined, { topic0 }) as never, res);
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ data: { signature: 'Ping(uint256)' } });
   });
 });

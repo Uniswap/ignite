@@ -3,6 +3,8 @@ import type {
   ArgValues,
   CallTarget,
   ContractSource,
+  Create2CallData,
+  Create3SaltProtection,
   DeployStep,
   GasOverrides,
   Hex,
@@ -48,6 +50,8 @@ export interface DraftCallStep {
   payable?: boolean;
   // Exclusive of RAW_CALL_DATA_EXCLUSIVE_FIELDS (enforced by the plan schema).
   data?: Hex;
+  // Fixed initcode created through the CREATE2 proxy; args fill its inputs.
+  create2?: Create2CallData;
   args?: ArgValues;
   argsPerChain?: Record<string, Partial<ArgValues>>;
   value?: string;
@@ -63,6 +67,15 @@ export interface DraftDeployExtras {
   strategy:
     | { kind: 'create' }
     | { kind: 'create2'; salt?: Hex32; saltPerChain?: Record<string, Hex32> }
+    | {
+        kind: 'create3';
+        salt?: Hex32;
+        saltPerChain?: Record<string, Hex32>;
+        // Salt-mining inputs; the plan only carries the salt.
+        saltSource?: 'own' | 'mine';
+        prefix?: string;
+        protection?: Create3SaltProtection;
+      }
     | { kind: 'plugin'; pluginId: string; params?: Record<string, unknown> };
   libraries?: Record<string, LibraryBinding>;
   librariesPerChain?: Record<string, Record<string, LibraryBinding>>;
@@ -101,6 +114,7 @@ export interface DeployDraftState {
   workflowRef?: {
     repoPathOrUrl: string;
     name: string;
+    local?: true;
     baseDocHash: string;
     docHash: string;
   };

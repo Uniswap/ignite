@@ -1,13 +1,18 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { BookOpen } from 'lucide-react';
+import type { BookPointer, ChainInfo } from '@ignite/api';
+import Dropdown from '../../../components/Dropdown';
 import Switch from '../../../components/Switch';
 import ExplorerLookupSuffix, {
   type ExplorerLookupOption,
 } from '../../../components/ExplorerLookup';
 import PointerValue, { type PointerOption } from './PointerValue';
+import { shortSignerAddress, type SignerAddressOption } from '../signerDisplay';
 import {
-  shortSignerAddress,
-  type SignerAddressOption,
-} from '../signerDisplay';
+  addressBookPickerChoices,
+  filterAddressBookChoices,
+} from '../addressBookEligibility';
+import { useAddressBooks } from '../addressBookCache';
 
 export interface AbiInput {
   name?: string;
@@ -24,6 +29,12 @@ interface AbiArgFieldProps {
   autoDefault?: boolean;
   eligibleSteps?: PointerOption[];
   signerOptions?: SignerAddressOption[];
+  selectedChainIds?: number[];
+  chainId?: number;
+  maskedChainIds?: number[];
+  contextualBookSourceKey?: string;
+  allowBookLink?: boolean;
+  chains?: ChainInfo[];
   explorerOptions?: ExplorerLookupOption[];
   onChange: (value: unknown) => void;
 }
@@ -98,6 +109,132 @@ function inputHint(type: string): string {
   return type;
 }
 
+function AddressBookAction({
+  onPick,
+  selectedChainIds,
+  chainId,
+  maskedChainIds,
+  contextualBookSourceKey,
+  allowBookLink,
+}: {
+  onPick: (value: string | BookPointer) => void;
+  selectedChainIds: number[];
+  chainId?: number;
+  maskedChainIds?: number[];
+  contextualBookSourceKey?: string;
+  allowBookLink: boolean;
+}) {
+  const books = useAddressBooks();
+  const [query, setQuery] = useState('');
+  const choices = useMemo(
+    () =>
+      addressBookPickerChoices(books, {
+        selectedChainIds,
+        chainId,
+        maskedChainIds,
+        contextualSourceKey: contextualBookSourceKey,
+        allowLink: allowBookLink,
+      }),
+    [
+      allowBookLink,
+      books,
+      chainId,
+      contextualBookSourceKey,
+      maskedChainIds,
+      selectedChainIds,
+    ]
+  );
+  const entries = useMemo(
+    () => filterAddressBookChoices(choices, query),
+    [choices, query]
+  );
+  // Hide the picker only when no entry fits this field at all. A search with
+  // no matches must keep the dropdown (and its search box) open.
+  if (!choices.length) return null;
+  return (
+    <Dropdown
+      anchor="right"
+      menuClassName="card-milky p-2 w-96 z-50"
+      renderTrigger={({ ref, toggle, getReferenceProps }) => (
+        <button
+          ref={ref}
+          type="button"
+          className="btn btn-sm btn-secondary absolute right-8 top-1/2 -translate-y-1/2"
+          aria-label="Choose address book entry"
+          onClick={toggle}
+          {...getReferenceProps()}
+        >
+          <BookOpen size={14} />
+        </button>
+      )}
+    >
+      {({ close }) => (
+        <div className="grid gap-2">
+          <input
+            className="input-glass"
+            placeholder="Search address book"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+          {!entries.length && (
+            <p className="text-xs text-muted px-2 py-1">
+              No entries match “{query}”.
+            </p>
+          )}
+          {entries.map(
+            ({
+              book,
+              entry,
+              sourceLabel,
+              resolutions,
+              plainAddress,
+              canLink,
+            }) => (
+              <div
+                key={`${book.source.kind}-${book.source.kind === 'repo' ? book.source.repoPathOrUrl : 'local'}-${entry.name}`}
+                className="flex items-center gap-2 rounded px-2 py-1 hover:bg-white/10"
+              >
+                <button
+                  type="button"
+                  className="text-left flex-1 disabled:cursor-default"
+                  disabled={!plainAddress}
+                  onClick={() => {
+                    if (plainAddress) {
+                      onPick(plainAddress);
+                      close();
+                    }
+                  }}
+                >
+                  <span className="block text-sm">
+                    {entry.name} — {sourceLabel}
+                  </span>
+                  <span className="mono-data text-xs text-muted">
+                    {Object.entries(resolutions)
+                      .map(([id, address]) => `${id}: ${address}`)
+                      .join(' · ') || plainAddress}
+                  </span>
+                </button>
+                {canLink && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-secondary"
+                    onClick={() => {
+                      onPick({ $book: { name: entry.name } });
+                      close();
+                    }}
+                  >
+                    Link
+                  </button>
+                )}
+              </div>
+            )
+          )}
+        </div>
+      )}
+    </Dropdown>
+  );
+}
+
 function validationMessage(type: string, value: string): string | undefined {
   if (!value) return undefined;
   if (/^uint/.test(type) && !/^\d+$/.test(value))
@@ -114,6 +251,8 @@ function validationMessage(type: string, value: string): string | undefined {
       return 'Enter even-length 0x-prefixed hex bytes.';
   }
   if (type.endsWith(']')) {
+    // v1 intentionally keeps ABI arrays in the JSON editor. The backend
+    // accepts nested $book pointers, but picker affordances are a follow-up.
     try {
       if (!Array.isArray(JSON.parse(value))) return 'Enter a JSON array.';
     } catch {
@@ -162,6 +301,12 @@ export default function AbiArgField({
   autoDefault = false,
   eligibleSteps,
   signerOptions = [],
+  selectedChainIds = [],
+  chainId,
+  maskedChainIds,
+  contextualBookSourceKey,
+  allowBookLink = false,
+  chains = [],
   explorerOptions = [],
   onChange,
 }: AbiArgFieldProps) {
@@ -198,6 +343,12 @@ export default function AbiArgField({
               autoDefault={autoDefault}
               eligibleSteps={eligibleSteps}
               signerOptions={signerOptions}
+              selectedChainIds={selectedChainIds}
+              chainId={chainId}
+              maskedChainIds={maskedChainIds}
+              contextualBookSourceKey={contextualBookSourceKey}
+              allowBookLink={allowBookLink}
+              chains={chains}
               explorerOptions={explorerOptions}
               onChange={(next) => onChange({ ...tuple, [key]: next })}
             />
@@ -220,6 +371,10 @@ export default function AbiArgField({
       value && typeof value === 'object' && '$ref' in value
         ? (value as { $ref: { kind: 'step'; stepId: string } })
         : undefined;
+    const book =
+      value && typeof value === 'object' && '$book' in value
+        ? (value as BookPointer)
+        : undefined;
     return (
       <div className="grid gap-2">
         <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -228,26 +383,48 @@ export default function AbiArgField({
           </span>
           <SignerFillAction options={signerOptions} onFill={onChange} />
         </div>
-        {eligibleSteps && (
+        {eligibleSteps && !book && (
           <PointerValue
             value={ref ?? literal}
             onChange={onChange}
             eligibleSteps={eligibleSteps}
           />
         )}
-        {!ref && (
+        {!ref && !book && (
           <div className="relative">
             <input
-              className="input-glass w-full pr-9"
+              className="input-glass w-full pr-16"
               value={literal}
               placeholder={inputHint(input.type)}
               aria-invalid={Boolean(invalid)}
               onChange={(event) => onChange(event.target.value)}
             />
+            <AddressBookAction
+              onPick={onChange}
+              selectedChainIds={selectedChainIds}
+              chainId={chainId}
+              maskedChainIds={maskedChainIds}
+              contextualBookSourceKey={contextualBookSourceKey}
+              allowBookLink={allowBookLink}
+            />
             <ExplorerLookupSuffix address={literal} options={explorerOptions} />
           </div>
         )}
-        {invalid && !ref && <span className="text-xs text-err">{invalid}</span>}
+        {book && (
+          <div className="flex items-center gap-2">
+            <span className="chip chip-info">Book: {book.$book.name}</span>
+            <button
+              type="button"
+              className="btn btn-sm btn-secondary"
+              onClick={() => onChange('')}
+            >
+              Clear
+            </button>
+          </div>
+        )}
+        {invalid && !ref && !book && (
+          <span className="text-xs text-err">{invalid}</span>
+        )}
       </div>
     );
   }
