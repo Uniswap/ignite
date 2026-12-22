@@ -392,6 +392,63 @@ describe('DeployEngine', () => {
       expect((await harness.engine.get('p1', run.id))!.lanes['1'].steps[0].address).toBeUndefined();
     });
 
+    it('pauses with create2-collision when code is already at the predicted address, and accept-deployed records it', async () => {
+      const plan = makePlan({ chains: [1], steps: [
+        ...create2Plan().steps,
+        { id: 'use', kind: 'call', target: { kind: 'step', stepId: 'v2' }, signature: 'ping()' },
+      ] });
+      (plan.steps[0] as { create2: { abi?: unknown[] } }).create2.abi = [{ type: 'function', name: 'ping', inputs: [], outputs: [], stateMutability: 'nonpayable' }];
+      const harness = makeEngine({
+        validate: async () => ({ ...validated(plan), predicted: { '1': { v2: { salt, initcodeHash: initcodeHashOf(fullInitcode), predictedAddress } } } }),
+        getCode: async () => '0x01',
+      });
+      const run = await launchDefault(harness, plan);
+      await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'create2-collision', 'create2 call collision paused');
+      expect(harness.executed).toHaveLength(0);
+      const current = (await harness.engine.get('p1', run.id))!;
+      await harness.engine.resolveLane('p1', run.id, 1, { action: 'accept-deployed', attemptId: current.lanes['1'].pause!.attemptId, commandId: crypto.randomUUID() });
+      await eventually(async () => (await harness.engine.get('p1', run.id))?.status === 'completed', 'accepted create2 call run completed');
+      const lane = (await harness.engine.get('p1', run.id))!.lanes['1'];
+      expect(lane.steps[0]).toMatchObject({ status: 'skipped', address: predictedAddress, attempts: [expect.objectContaining({ resolution: 'accept-deployed' })] });
+      // The later call resolves its target through the accepted address.
+      expect(harness.executed[0]).toMatchObject({ to: predictedAddress });
+    });
+
+    it('accept-deployed on a create2 call with no code at the address sends it again', async () => {
+      const plan = create2Plan();
+      let collide = true;
+      const harness = makeEngine({
+        validate: async () => ({ ...validated(plan), predicted: { '1': { v2: { salt, initcodeHash: initcodeHashOf(fullInitcode), predictedAddress } } } }),
+        getCode: async () => (collide ? '0x01' : '0x'),
+      });
+      const run = await launchDefault(harness, plan);
+      await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'create2-collision', 'collision paused');
+      collide = false;
+      const current = (await harness.engine.get('p1', run.id))!;
+      await harness.engine.resolveLane('p1', run.id, 1, { action: 'accept-deployed', attemptId: current.lanes['1'].pause!.attemptId, commandId: crypto.randomUUID() });
+      await eventually(() => harness.executed.length > 0, 'create2 call sent after the address was empty');
+      expect(harness.executed[0]).toMatchObject({ to: CREATE2_PROXY_ADDRESS, data: concatHex([salt, fullInitcode]) });
+    });
+
+    it('predicts a create2 call that points at an earlier plain create at execution and records that address', async () => {
+      const plan = makePlan({ chains: [1], steps: [
+        { id: 'step-1', kind: 'deploy', contractId: 'c1' },
+        { id: 'v2', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, create2: { salt, initcode: '0x6000', inputs: [{ name: 'feeToSetter', type: 'address' }] }, args: { feeToSetter: { $ref: { kind: 'step', stepId: 'step-1' } } } },
+      ] });
+      const created = RECEIPT.contractAddress;
+      const dynamicCode = concatHex(['0x6000', encodeAbiParameters([{ type: 'address' }], [created])]);
+      const dynamicAddress = predictCreate2Address(salt, initcodeHashOf(dynamicCode));
+      let sent = 0;
+      const harness = makeEngine({
+        getCode: async (_url, address) => (address.toLowerCase() === dynamicAddress.toLowerCase() && sent > 1 ? '0x01' : '0x'),
+      });
+      const run = await launchDefault(harness, plan);
+      await eventually(() => { sent = harness.executed.length; return sent > 1; }, 'dynamic create2 call sent');
+      expect(harness.executed[1]).toMatchObject({ to: CREATE2_PROXY_ADDRESS, data: concatHex([salt, dynamicCode]) });
+      await eventually(async () => (await harness.engine.get('p1', run.id))?.status === 'completed', 'dynamic create2 call completed');
+      expect((await harness.engine.get('p1', run.id))!.lanes['1'].steps[1]).toMatchObject({ status: 'confirmed', predictedAddress: dynamicAddress, address: dynamicAddress });
+    });
+
     // create mode is a plain contract creation: no `to`, address from the receipt.
     const createPlan = () => makePlan({ chains: [1], steps: [
       { id: 'v2', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, create2: { mode: 'create', initcode: '0x6000', inputs: [{ name: 'feeToSetter', type: 'address' }] }, args: { feeToSetter: ADDRESS } },
