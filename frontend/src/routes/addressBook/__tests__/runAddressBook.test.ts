@@ -154,4 +154,12 @@ describe('run address book generation', () => {
     } as unknown as RunRecord;
     expect(addressBookCandidatesFromRun(run)[0]?.entry).toEqual({ name: 'vault', address: one });
   });
+  it('keeps a single-chain run per chain even though every plan chain confirmed', () => {
+    const one = '0x1111111111111111111111111111111111111111' as const;
+    const run = {
+      plan: { chains: [1], contracts: [{ id: 'a', contractName: 'Vault' }], steps: [{ id: 'deploy-a', kind: 'deploy', contractId: 'a' }] },
+      lanes: { '1': { steps: [{ stepId: 'deploy-a', status: 'confirmed', address: one, attempts: [] }] } },
+    } as unknown as RunRecord;
+    expect(addressBookCandidatesFromRun(run)[0]?.entry).toEqual({ name: 'vault', perChain: { '1': one } });
+  });
 });

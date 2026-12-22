@@ -1,7 +1,9 @@
 // @ts-expect-error Vitest is supplied by the repository test command via npx.
 import { describe, expect, it } from 'vitest';
 import type { DeploymentPlan } from '@ignite/api';
+import { ApiError } from '@ignite/api/client';
 import {
+  promotionApplyFailureIsStale,
   promotionEntryAddresses,
   promotionApplyRequest,
   promotionNameValid,
@@ -98,5 +100,16 @@ describe('promotion rename validation', () => {
 
   it('accepts a free, valid name', () => {
     expect(promotionRenameError('owner', 'owner-2', referenced, {})).toBeUndefined();
+  });
+  // Every 409 used to be read as a stale preview, which refreshed the preview
+  // and dropped the list of files a failed rollback left modified.
+  it('treats only stale-preview conflicts as stale', () => {
+    const error = (status: 409 | 500, code: string) =>
+      new ApiError('failed', status, { statusCode: status, error: 'x', code, message: 'failed' });
+    expect(promotionApplyFailureIsStale(error(409, 'PROMOTION_PREVIEW_STALE'))).toBe(true);
+    expect(promotionApplyFailureIsStale(error(409, 'PROMOTION_BOOK_CONFLICT'))).toBe(true);
+    expect(promotionApplyFailureIsStale(error(409, 'PROMOTION_ROLLBACK_INCOMPLETE'))).toBe(false);
+    expect(promotionApplyFailureIsStale(error(500, 'PROMOTION_ROLLBACK_INCOMPLETE'))).toBe(false);
+    expect(promotionApplyFailureIsStale(new Error('x'))).toBe(false);
   });
 });

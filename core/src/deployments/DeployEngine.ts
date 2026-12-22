@@ -284,7 +284,7 @@ export class DeployEngine {
           : {}),
         validation: validated.report,
         ...(args.workflow ? { workflow: globalThis.structuredClone(args.workflow) } : {}),
-        ...(validated.bookResolutions ? { bookResolutions: globalThis.structuredClone(validated.bookResolutions) } : {}),
+        ...(validated.bookResolutions ? { bookResolutions: globalThis.structuredClone(validated.bookResolutions), bookPlan: globalThis.structuredClone(args.plan) } : {}),
         ...(Object.keys(validated.report.chains).length
           ? { simulationTiers: Object.fromEntries(Object.entries(validated.report.chains).flatMap(([key, checklist]) => {
               const tier = (checklist.simulation?.details as { tier?: 'simulateV1' | 'fork' | 'estimate' } | undefined)?.tier;

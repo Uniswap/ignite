@@ -8,6 +8,7 @@ import {
   clearDraft,
   removeContract,
   hydrateWorkflowDraft,
+  draftIsActive,
 } from '../../store/features/deployments/deployDraftSlice';
 import ConfirmDialog from '../../components/ConfirmDialog';
 import WizardStepper from './components/WizardStepper';
@@ -137,7 +138,7 @@ export default function DeployWizardPage() {
       ? selectWorkflowDocument(state, workflowRepo, workflowName)
       : undefined
   );
-  const draftActive = draft.contracts.length > 0;
+  const draftActive = draftIsActive(draft);
   const {
     entries: artifactEntries,
     artifacts,

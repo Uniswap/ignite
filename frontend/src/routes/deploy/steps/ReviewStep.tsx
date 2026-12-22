@@ -22,6 +22,7 @@ import {
   setAcknowledgeUninitialized,
   acknowledgeArtifactDrift,
   setWorkflowRunHooks,
+  draftBookBinding,
 } from '../../../store/features/deployments/deployDraftSlice';
 import { runSnapshotReceived } from '../../../store/features/deployments/deploymentsSlice';
 import ValidationChecklist from '../components/ValidationChecklist';
@@ -580,6 +581,7 @@ export default function ReviewStep({ plan }: ReviewStepProps) {
           rpcSelection={rpcSelection}
           frozenInputs={frozenInputs}
           storageResetKey={report}
+          bookBinding={draftBookBinding(draft)}
           onAcknowledge={acknowledge}
           onAcceptArtifactDrift={(drifts) => {
             for (const drift of drifts)

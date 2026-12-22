@@ -4,6 +4,8 @@ import {
   blankRow,
   entriesFromRows,
   parsePerChain,
+  perChainTextError,
+  rowsSaveError,
   rowsFromEntries,
   updateRow,
 } from '../addressBookRows';
@@ -42,5 +44,19 @@ describe('address book page rows', () => {
   it('gives every row a distinct id', () => {
     const rows = [...rowsFromEntries([{ name: 'x', address: a }, { name: 'x', address: b }]), blankRow()];
     expect(new Set(rows.map((row) => row.rowId)).size).toBe(3);
+  });
+  // Save used the same lenient parse as typing, so an incomplete part such as
+  // "10:0x..." or a repeated chain was dropped and the save still went through.
+  it('reports incomplete parts and repeated chains so Save can be blocked', () => {
+    expect(perChainTextError('')).toBeUndefined();
+    expect(perChainTextError(`1=${a}, 10=${b}`)).toBeUndefined();
+    expect(perChainTextError(`1=${a}, `)).toBeUndefined();
+    expect(perChainTextError(`1=${a}, 10:${b}`)).toMatch(/10:/);
+    expect(perChainTextError('1=')).toMatch(/1=/);
+    expect(perChainTextError(`1=${a}, 1=${b}`)).toMatch(/chain 1/i);
+    const good = updateRow(blankRow(), { name: 'gov', perChainText: `1=${a}` });
+    const bad = updateRow(blankRow(), { name: 'owner', perChainText: `1=${a}, 10:${b}` });
+    expect(rowsSaveError([good])).toBeUndefined();
+    expect(rowsSaveError([good, bad])).toMatch(/owner/);
   });
 });

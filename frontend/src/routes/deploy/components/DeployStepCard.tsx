@@ -18,6 +18,7 @@ import { decodeUrlEncodingForDisplay } from '../../../utils/displayText';
 import Select from '../../../components/Select';
 import { apiClient } from '../../../store/api/client';
 import { useEffect, useRef, useState } from 'react';
+import { workflowBookSourceKey } from '../addressBookEligibility';
 
 function libraryReferences(data: ArtifactData | undefined) {
   return Object.entries(data?.creationCodeLinkReferences ?? {}).flatMap(
@@ -61,7 +62,7 @@ export default function DeployStepCard({ step, data, onMove }: { step: DraftDepl
     }))
   );
   const selectedWrapper = draft.steps.find((candidate): candidate is DraftDeployStep => candidate.kind === 'deploy' && candidate.wraps?.stepId === step.id);
-  const addressBookProps = { selectedChainIds: draft.chains, contextualBookSourceKey: draft.workflowRef && !draft.workflowRef.local ? `repo:${draft.workflowRef.repoPathOrUrl}` : 'local', allowBookLink: true, chains };
+  const addressBookProps = { selectedChainIds: draft.chains, contextualBookSourceKey: workflowBookSourceKey(draft.workflowRef), allowBookLink: true, chains };
   const explorerOptions = explorerLookupOptions(chains, draft.chains);
   return <article className="card-milky p-4 grid gap-4">
     <header className="flex gap-2 items-start"><div className="flex-1"><h3 className="font-semibold">{contract?.contractName ?? decodeUrlEncodingForDisplay(step.contractId)}</h3><p className="mono-data text-muted">{sourcePath ? decodeUrlEncodingForDisplay(sourcePath) : undefined}</p></div><button type="button" className="btn btn-sm btn-secondary" aria-label="Move step up" onClick={() => onMove(-1)}>↑</button><button type="button" className="btn btn-sm btn-secondary" aria-label="Move step down" onClick={() => onMove(1)}>↓</button></header>

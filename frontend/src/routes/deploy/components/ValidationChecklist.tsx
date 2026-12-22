@@ -31,6 +31,7 @@ interface ValidationChecklistProps {
   rpcSelection?: RpcSelection;
   frozenInputs?: FrozenInputs;
   storageResetKey?: unknown;
+  bookBinding?: { repoPathOrUrl: string; local?: true };
 }
 
 function formatValue(value: unknown): string {
@@ -232,6 +233,7 @@ export default function ValidationChecklist({
   rpcSelection,
   frozenInputs,
   storageResetKey,
+  bookBinding,
 }: ValidationChecklistProps) {
   const eventAbis = Object.values(frozenInputs ?? {}).flatMap((input) => Array.isArray(input.abi) ? [input.abi as Abi] : []);
   const abiByAddress = useMemo(
@@ -250,7 +252,7 @@ export default function ValidationChecklist({
     setStorageResults((current) => ({ ...current, [key]: {} }));
     try {
       const response = await apiClient.request('getStorageSlotChanges', {
-        body: { plan, rpcSelection, chainId, stepId, ...(baseBlock === undefined ? {} : { baseBlock }) },
+        body: { plan, rpcSelection, chainId, stepId, ...(baseBlock === undefined ? {} : { baseBlock }), ...(bookBinding ? { workflow: bookBinding } : {}) },
       });
       if (!('data' in response)) throw new Error(response.message);
       setStorageResults((current) => ({ ...current, [key]: { data: response.data } }));

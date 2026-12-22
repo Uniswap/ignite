@@ -20,7 +20,7 @@ export function createWorkflowPromotionHandlers(
         return reply.status(200).send({ data });
       } catch (error) {
         if (error instanceof WorkflowPromotionError)
-          return reply.status(error.statusCode).send({ statusCode: error.statusCode, error: error.statusCode === 404 ? 'Not Found' : error.statusCode === 409 ? 'Conflict' : error.statusCode === 422 ? 'Unprocessable Entity' : 'Bad Request', code: error.code, message: error.message });
+          return reply.status(error.statusCode).send({ statusCode: error.statusCode, error: error.statusCode === 404 ? 'Not Found' : error.statusCode === 409 ? 'Conflict' : error.statusCode === 422 ? 'Unprocessable Entity' : error.statusCode === 500 ? 'Internal Server Error' : 'Bad Request', code: error.code, message: error.message });
         return sendCaughtError(reply, error, ErrorCodes.WORKFLOW_PROMOTION_FAILED, 'Workflow promotion failed');
       }
     },

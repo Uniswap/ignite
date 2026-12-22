@@ -24,6 +24,7 @@ import type {
   WorkflowRunBinding,
   BookResolutions,
   StorageSlotChangesData,
+  BookBinding,
 } from '@ignite/api';
 import { CREATE2_PROXY_ADDRESS, CREATE2_PROXY_RUNTIME_HASH, CREATEX_ADDRESS, CREATEX_RUNTIME_HASH } from '@ignite/api';
 import { ArtifactFreezeService } from './ArtifactFreezeService.js';
@@ -466,13 +467,14 @@ function defaultDeps(): ValidationDeps {
 // review simulation. Rebuilding the same frozen inputs, signer map, nonce
 // snapshot, and schedule keeps the requested transaction deterministic.
 export async function storageSlotChanges(
-  plan: DeploymentPlan,
+  draftPlan: DeploymentPlan,
   rpcSelection: RpcSelection,
   chainId: number,
   stepId: string,
   baseBlock?: number,
-  overrides?: Partial<ValidationDeps>,
+  overrides?: Partial<ValidationDeps> & { bookBinding?: BookBinding },
 ): Promise<StorageSlotChangesData> {
+  let plan = draftPlan;
   if (!plan.chains.includes(chainId)) throw new Error(`Chain ${chainId} is not in this plan`);
   if (!plan.steps.some((step) => step.id === stepId)) throw new Error(`Step ${stepId} is not in this plan`);
   const deps: ValidationDeps = { ...defaultDeps(), ...overrides };
@@ -481,6 +483,9 @@ export async function storageSlotChanges(
   if (!endpoint?.url) throw new Error(`No RPC endpoint is selected for chain ${chainId}`);
   const contractTypes = await deps.freezeContractTypes(plan.contracts);
   const frozen = await deps.freezeInputs(deps.profileId ?? 'default', plan.contracts, contractTypes);
+  // Same resolution as validation: a draft's $book pointers and book call
+  // targets resolve against the bound workflow's book before scheduling.
+  plan = (await deps.resolveBookPointers(plan, frozen, deps.profileId ?? 'default', overrides?.bookBinding)).plan;
   const signerResults = validateSigners(plan, chainId, await deps.listAccounts(), undefined);
   if (!signerResults.item.ok) throw new Error(signerResults.item.message);
   const client = deps.createClient(endpoint.url);

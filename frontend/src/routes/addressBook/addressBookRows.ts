@@ -35,6 +35,34 @@ export function parsePerChain(text: string): Record<string, Hex> | undefined {
   return pairs.length ? Object.fromEntries(pairs) : undefined;
 }
 
+// The parse above is lenient so typing is not interrupted, which means Save
+// cannot rely on it: a non-empty part that is not a complete "chain=address"
+// pair, or a chain given twice, would be dropped silently. Returns a message
+// for the first such problem, or undefined when the text is safe to save.
+export function perChainTextError(text: string): string | undefined {
+  const seen = new Set<string>();
+  for (const raw of text.split(',')) {
+    const part = raw.trim();
+    if (!part) continue;
+    const separator = part.indexOf('=');
+    const chain = separator < 0 ? '' : part.slice(0, separator).trim();
+    const address = separator < 0 ? '' : part.slice(separator + 1).trim();
+    if (!chain || !address)
+      return `Incomplete per-chain override "${part}"; use chain=address.`;
+    if (seen.has(chain)) return `Chain ${chain} is listed more than once.`;
+    seen.add(chain);
+  }
+  return undefined;
+}
+
+export function rowsSaveError(rows: AddressBookRow[]): string | undefined {
+  for (const row of rows) {
+    const problem = perChainTextError(row.perChainText);
+    if (problem) return `${row.entry.name || 'Unnamed entry'}: ${problem}`;
+  }
+  return undefined;
+}
+
 export function rowsFromEntries(entries: AddressBookEntry[]): AddressBookRow[] {
   return entries.map((entry) => ({
     rowId: newRowId(),

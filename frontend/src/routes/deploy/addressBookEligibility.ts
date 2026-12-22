@@ -24,6 +24,16 @@ export function addressBookSourceKey(book: AddressBookView): string {
     : `repo:${book.source.repoPathOrUrl}`;
 }
 
+// The book a workflow resolves against: its repo book for a repo workflow and
+// the local book for a local workflow or a draft with no workflow.
+export function workflowBookSourceKey(
+  workflow: { repoPathOrUrl: string; local?: boolean } | undefined
+): string {
+  return workflow && !workflow.local
+    ? `repo:${workflow.repoPathOrUrl}`
+    : 'local';
+}
+
 export function addressBookPickerChoices(
   books: AddressBookView[],
   context: AddressBookPickerContext

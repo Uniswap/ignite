@@ -26,6 +26,7 @@ import { SyntaxHighlighter } from '../../../../components/SyntaxHighlighter';
 import Select from '../../../../components/Select';
 import {
   addContracts,
+  draftIsActive,
   removeContract,
 } from '../../../../store/features/deployments/deployDraftSlice';
 import { contractSourceId } from '../../../../utils/contractSourceId';
@@ -347,7 +348,9 @@ export default function FilePage() {
   const draftContracts = useSelector(
     (state: RootState) => state.deployDraft.contracts
   );
-  const draftActive = draftContracts.length > 0;
+  const draftActive = useSelector((state: RootState) =>
+    draftIsActive(state.deployDraft)
+  );
   const selectedContractId =
     frameworkId && selectedArtifact
       ? contractSourceId({

@@ -34,6 +34,31 @@ const initialState: DeployDraftState = {
   unseenIds: [],
 };
 
+// A draft is a live session when it has contracts, or when it was loaded from
+// a workflow that has steps: a workflow of calls only (an ownership handover)
+// has no contracts but is still a draft the user can review, run or discard.
+export function draftIsActive(
+  draft: Pick<DeployDraftState, 'contracts' | 'steps' | 'workflowRef'>
+): boolean {
+  return (
+    draft.contracts.length > 0 ||
+    (Boolean(draft.workflowRef) && draft.steps.length > 0)
+  );
+}
+
+// The book a draft's $book pointers resolve against, sent with every request
+// that resolves them server-side: the bound repo workflow's book, or the
+// local book for a local workflow (no binding means the local book too).
+export function draftBookBinding(
+  draft: Pick<DeployDraftState, 'workflowRef'>
+): { repoPathOrUrl: string; local?: true } | undefined {
+  const ref = draft.workflowRef;
+  if (!ref) return undefined;
+  return ref.local
+    ? { repoPathOrUrl: ref.repoPathOrUrl, local: true }
+    : { repoPathOrUrl: ref.repoPathOrUrl };
+}
+
 function stepFor(contract: DraftContract) {
   return {
     id: `deploy-${contract.id}`,
@@ -422,7 +447,7 @@ const deployDraftSlice = createSlice({
       // The first add into an empty draft navigates the user straight into
       // the wizard, so those contracts are seen by definition. Only additions
       // to an already-active draft feed the sidebar badge.
-      const wasEmpty = state.contracts.length === 0;
+      const wasEmpty = !draftIsActive(state);
       const existing = new Set(state.contracts.map((contract) => contract.id));
       for (const contract of action.payload) {
         if (existing.has(contract.id)) continue;
@@ -439,10 +464,10 @@ const deployDraftSlice = createSlice({
         (step) => step.kind === 'deploy' && step.contractId === id
       );
       if (removed) removeWrappersFor(state, removed.id);
-      if (state.contracts.length === 1) {
+      if (state.contracts.length === 1 && !state.workflowRef) {
         // Removing the last contract ends the session. Chains, signers, name
         // and idempotency key must not silently survive into the next
-        // deployment's "first" add.
+        // deployment's "first" add. A workflow draft keeps its call steps.
         return initialState;
       }
       if (removed) {
@@ -450,6 +475,7 @@ const deployDraftSlice = createSlice({
         removeStepAndSource(state, removed.id);
       }
       state.unseenIds = state.unseenIds.filter((unseen) => unseen !== id);
+      if (!draftIsActive(state)) return initialState;
     },
     markDraftSeen(state) {
       state.unseenIds = [];

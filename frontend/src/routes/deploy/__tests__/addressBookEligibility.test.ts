@@ -4,6 +4,7 @@ import type { AddressBookView } from '@ignite/api';
 import {
   addressBookPickerChoices,
   filterAddressBookChoices,
+  workflowBookSourceKey,
 } from '../addressBookEligibility';
 
 const localOne = '0x1111111111111111111111111111111111111111' as const;
@@ -108,5 +109,13 @@ describe('address book picker search', () => {
     const choices = [choice('treasury', 'Local address book')];
     expect(filterAddressBookChoices(choices, '  ')).toHaveLength(1);
     expect(filterAddressBookChoices(choices, 'nope')).toHaveLength(0);
+  });
+  // A local workflow got a "repo:" key, which never matches the local book, so
+  // Link was not offered and per-chain-only local entries were hidden.
+  it('keys a local workflow to the local book and a repo workflow to its repo', () => {
+    expect(workflowBookSourceKey({ repoPathOrUrl: '/r', local: true })).toBe('local');
+    expect(workflowBookSourceKey({ repoPathOrUrl: '/r', local: false })).toBe('repo:/r');
+    expect(workflowBookSourceKey({ repoPathOrUrl: '/r' })).toBe('repo:/r');
+    expect(workflowBookSourceKey(undefined)).toBe('local');
   });
 });
