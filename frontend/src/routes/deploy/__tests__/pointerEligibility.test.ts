@@ -157,6 +157,20 @@ describe('eligiblePointerSteps', () => {
     ).toEqual(['args', 'target', 'library']);
   });
 
+  it('offers an earlier raw initcode call as a call target, but not a later one', () => {
+    const state = draft();
+    const create2 = { mode: 'create' as const, initcode: '0x60' as `0x${string}`, abi: [] };
+    state.steps.splice(1, 0,
+      { id: 'factory', kind: 'call', target: { kind: 'address', address: '0x4e59b44847b379578588920cA78FbF26c0B4956C' }, create2 },
+      { id: 'call', kind: 'call', target: null },
+      { id: 'later-factory', kind: 'call', target: { kind: 'address', address: '0x4e59b44847b379578588920cA78FbF26c0B4956C' }, create2 },
+    );
+
+    const options = callTargetPointerSteps(state, 'call');
+    expect(options).toContainEqual({ stepId: 'factory', label: 'factory' });
+    expect(options.map((option) => option.stepId)).not.toContain('later-factory');
+  });
+
   it('explains why later call targets are unavailable but permits static deterministic argument pointers', () => {
     const state = draft();
     state.steps.splice(1, 0, { id: 'call', kind: 'call', target: null });

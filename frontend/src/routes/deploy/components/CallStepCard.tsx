@@ -123,9 +123,11 @@ export default function CallStepCard({ step, artifactData, onMove }: { step: Dra
   const callTargetDeploy = targetDeploy?.kind === 'deploy' && targetDeploy.wraps
     ? draft.steps.find((item) => item.id === targetDeploy.wraps!.stepId && item.kind === 'deploy')
     : targetDeploy;
+  // A raw initcode call carries its created contract's ABI, as in core's callTargetAbi.
+  const targetCreate2 = targetStepId ? draft.steps.find((item) => item.id === targetStepId && item.kind === 'call' && item.create2) : undefined;
   const targetAbi = (callTargetDeploy?.kind === 'deploy'
       ? artifactData[callTargetDeploy.contractId]?.abi
-      : undefined) as Array<{ type?: string; name?: string; inputs?: AbiInput[]; stateMutability?: string }> | undefined;
+      : targetCreate2?.kind === 'call' ? targetCreate2.create2?.abi : undefined) as Array<{ type?: string; name?: string; inputs?: AbiInput[]; stateMutability?: string }> | undefined;
   const functions = callFunctionOptions(targetAbi);
   const create2Inputs = step.create2?.inputs;
   const inputs = useMemo(
