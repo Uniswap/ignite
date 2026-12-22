@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { ArtifactData } from '@ignite/api';
+import type { ArtifactData, ExternalResolution } from '@ignite/api';
 import { useAppDispatch, useAppSelector } from '../../../store';
 import { addCallStep, confirmExternalResolution, moveStep, toggleWorkflowStep, workflowDependentsForExclusion } from '../../../store/features/deployments/deployDraftSlice';
 import DeployStepCard from '../components/DeployStepCard';
@@ -8,7 +8,7 @@ import CallStepCard from '../components/CallStepCard';
 import ConfirmDialog from '../../../components/ConfirmDialog';
 import { workflowDocumentFromDraft } from '../../../store/features/deployments/workflowDraft';
 import { collectUnboundWorkflowSlots } from '../projection';
-import UnboundSlotPicker from '../components/UnboundSlotPicker';
+import UnboundSlotPicker, { ManualSlotPicker, unboundProducer } from '../components/UnboundSlotPicker';
 import { decodeUrlEncodingForDisplay } from '../../../utils/displayText';
 
 export default function StepsStep({ artifacts }: { artifacts: Record<string, ArtifactData> }) {
@@ -23,9 +23,11 @@ export default function StepsStep({ artifacts }: { artifacts: Record<string, Art
     {!draft.workflowRef && <button type="button" className="btn btn-secondary justify-self-start" onClick={() => dispatch(addCallStep(draft.steps.length - 1))}>+ Add call</button>}
     {draft.workflowRef && unboundGroups.length > 0 && <div className="grid gap-3"><h3 className="font-semibold">Unresolved per-chain pointers</h3>{unboundGroups.map((slots) => {
       if (!slots?.length || !workflowDocument) return null;
-      const producer = workflowDocument.steps.find((step) => step.id === slots[0].sourceStepId);
-      const source = producer?.kind === 'deploy' ? workflowDocument.sources.find((item) => item.id === producer.contractId) : undefined;
-      return source ? <UnboundSlotPicker key={`${slots[0].stepId}-${slots[0].path}`} repoPathOrUrl={draft.workflowRef!.repoPathOrUrl} workflowName={draft.workflowRef!.name} slots={slots} source={source} onConfirm={(resolution) => dispatch(confirmExternalResolution(resolution))} /> : null;
+      const producer = unboundProducer(workflowDocument, slots[0].sourceStepId);
+      const key = `${slots[0].stepId}-${slots[0].path}`;
+      const onConfirm = (resolution: ExternalResolution) => dispatch(confirmExternalResolution(resolution));
+      if (producer?.kind === 'manual') return <ManualSlotPicker key={key} slots={slots} onConfirm={onConfirm} />;
+      return producer ? <UnboundSlotPicker key={key} repoPathOrUrl={draft.workflowRef!.repoPathOrUrl} workflowName={draft.workflowRef!.name} slots={slots} source={producer.source} onConfirm={onConfirm} /> : null;
     })}</div>}
     <ConfirmDialog open={Boolean(pendingToggle)} onOpenChange={(open) => { if (!open) setPendingToggle(undefined); }} title="Exclude a depended-on step?" description={pendingToggle ? `These steps depend on it: ${workflowDependentsForExclusion(draft, pendingToggle).map(decodeUrlEncodingForDisplay).join(', ')}.` : ''} confirmText="Exclude step" variant="warning" onConfirm={() => { if (pendingToggle) dispatch(toggleWorkflowStep(pendingToggle)); }} />
   </section>;
