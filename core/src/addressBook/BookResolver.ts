@@ -103,7 +103,9 @@ function constructorInputs(abi: unknown): AbiParameter[] {
 }
 
 function callInputs(step: Extract<DeploymentPlan['steps'][number], { kind: 'call' }>, chainId: number, abi: unknown): readonly AbiParameter[] {
-  if (!step.signature) return [];
+  // A raw initcode step has no signature; its args fill create2.inputs,
+  // which callAbiItem exposes as a synthetic function.
+  if (!step.signature && !step.create2) return [];
   try { return callAbiItem(step, chainId, abi)?.inputs ?? []; }
   catch { return []; }
 }
