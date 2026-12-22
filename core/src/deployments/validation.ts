@@ -33,12 +33,14 @@ import {
   mergeArgs,
   mergeGas,
   missingArgKeys,
+  planWithSteps,
   resolveStepValues,
   resolveSigner,
   toConstructorArgs,
   validateDependencies,
   callAbiItem,
   callTargetAbi,
+  stepsWithDependencies,
 } from './resolver.js';
 import { ackIsFresh, buildChainPredictions, buildInitcode, buildRuntimeCode, buildSchedule, hasPredicted, type ChainPredictions } from './schedule.js';
 import {
@@ -484,7 +486,12 @@ export async function storageSlotChanges(
   const contractTypes = await deps.freezeContractTypes(plan.contracts);
   const frozen = await deps.freezeInputs(deps.profileId ?? 'default', plan.contracts, contractTypes);
   // Same resolution as validation: a draft's $book pointers and book call
-  // targets resolve against the bound workflow's book before scheduling.
+  // targets resolve against the bound workflow's book before scheduling. The
+  // replay sends every step up to the traced one, so those steps and what
+  // they point at are resolved; later, unrelated steps are left out so their
+  // unresolved entries cannot block the trace.
+  const targetIndex = plan.steps.findIndex((step) => step.id === stepId);
+  plan = planWithSteps(plan, stepsWithDependencies(plan, plan.steps.slice(0, targetIndex + 1).map((step) => step.id), [chainId]));
   plan = (await deps.resolveBookPointers(plan, frozen, deps.profileId ?? 'default', overrides?.bookBinding)).plan;
   const signerResults = validateSigners(plan, chainId, await deps.listAccounts(), undefined);
   if (!signerResults.item.ok) throw new Error(signerResults.item.message);
