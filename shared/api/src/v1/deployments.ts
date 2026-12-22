@@ -676,6 +676,10 @@ export interface RunRecord {
   simulationTiers?: Record<string, 'simulateV1' | 'fork' | 'estimate'>;
   workflow?: WorkflowRunBinding;
   bookResolutions?: BookResolutions;
+  /** The plan as submitted, with its $book pointers and book call targets,
+   * kept when validation resolved any of them. `plan` holds the resolved
+   * literals the run executes; promotion rebuilds pointers from this one. */
+  bookPlan?: DeploymentPlan;
   hookRuns?: Record<string, HookRunRecord>;
   repoArtifact?: RepoArtifactOutcome;
 }
@@ -945,6 +949,7 @@ export const RunRecordSchema = z.object({
   simulationTiers: z.record(ChainIdKeySchema, z.enum(['simulateV1', 'fork', 'estimate'])).optional(),
   workflow: WorkflowRunBindingSchema.optional(),
   bookResolutions: z.record(ChainIdKeySchema, z.array(z.object({ stepId: z.string().min(1), argPath: z.string().min(1), entry: z.string().min(1), address: AddressSchema, source: z.enum(['local', 'repo']), bookHash: z.string().regex(SHA256_HEX) }).strict())).optional(),
+  bookPlan: DeploymentPlanSchema.optional(),
   hookRuns: z.record(z.string().min(1), HookRunRecordSchema).optional(),
   repoArtifact: RepoArtifactOutcomeSchema.optional(),
 }) satisfies z.ZodType<RunRecord>;

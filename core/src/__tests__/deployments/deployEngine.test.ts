@@ -919,6 +919,9 @@ describe('DeployEngine', () => {
       expectedBookHash: { local: secondHash },
     });
     expect(run.plan.steps[0]).toMatchObject({ args: { owner: secondAddress } });
+    // The submitted plan with its pointers is kept so promotion does not have
+    // to reconstruct pointers from the resolved literals.
+    expect(run.bookPlan).toEqual(sourcePlan);
     expect(run.bookResolutions?.['1']?.[0]).toMatchObject({
       address: secondAddress,
       bookHash: secondHash,
