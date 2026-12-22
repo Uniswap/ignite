@@ -3,7 +3,7 @@ import test from 'node:test';
 
 // Avoid invoking the CLI entrypoint while importing the built helper.
 process.env.IGNITE_PLUGIN_BUILD = 'true';
-const { CONFIG_ENV_PLACEHOLDER, forgeErrorLine, standardJsonUsesPlaceholder, foundryCacheProfile, foundryVerifyArgs, missingConfigEnvVar, runWithConfigEnvPlaceholders, standardJsonSettingsMismatches } = await import('./dist/index.js');
+const { CONFIG_ENV_PLACEHOLDER, forgeErrorLine, standardJsonUsesPlaceholder, foundryCacheProfile, foundryFilesCachePath, foundryVerifyArgs, missingConfigEnvVar, runWithConfigEnvPlaceholders, standardJsonSettingsMismatches } = await import('./dist/index.js');
 
 function artifact(settings, version = '0.8.26+commit.8a97fa7a') {
   return {
@@ -168,4 +168,9 @@ test('extracts the forge error line for the bundle failure message', () => {
   const stderr = '\u001b[2m2026\u001b[0m \u001b[31mERROR\u001b[0m sources: missing\nError: \u001b[31mcompilation profile `v9` not found\u001b[0m\n\nContext:';
   assert.equal(forgeErrorLine(stderr), 'Error: compilation profile `v9` not found');
   assert.equal(forgeErrorLine('warning only'), undefined);
+});
+
+test('reads the files cache from a custom cache_path', () => {
+  assert.equal(foundryFilesCachePath('/workspace', 'cache'), '/workspace/cache/solidity-files-cache.json');
+  assert.equal(foundryFilesCachePath('/workspace', 'foundry-cache'), '/workspace/foundry-cache/solidity-files-cache.json');
 });

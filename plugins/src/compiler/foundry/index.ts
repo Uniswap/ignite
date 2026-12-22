@@ -639,9 +639,8 @@ export class FoundryPlugin extends CompilerPlugin {
       const contractIdentifier = foundryContractIdentifier(artifact);
       const solcVersion = artifact.metadata?.compiler?.version;
       const creationCode = artifact.bytecode?.object;
-      const cache = await readJsonFile<FoundryFilesCache>(
-        join("/workspace", "cache", "solidity-files-cache.json"),
-      );
+      const cacheDir = await this.getFoundryDir("/workspace", "cache_path", "cache");
+      const cache = await readJsonFile<FoundryFilesCache>(foundryFilesCachePath("/workspace", cacheDir));
       const verifyArgs = foundryVerifyArgs(options.artifactPath, artifact, cache);
       if (!contractIdentifier || !solcVersion || !creationCode || !verifyArgs) {
         return bundleUnavailable(
@@ -794,6 +793,11 @@ export class FoundryPlugin extends CompilerPlugin {
       };
     }
   }
+}
+
+// The files cache lives under foundry.toml's cache_path, not always under cache/.
+export function foundryFilesCachePath(workspaceRoot: string, cacheDir: string): string {
+  return join(workspaceRoot, cacheDir, "solidity-files-cache.json");
 }
 
 function bundleUnavailable(
