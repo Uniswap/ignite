@@ -351,10 +351,14 @@ export const DeploymentPlanSchema = createRequestSchema<DeploymentPlan>(
     chains: z.array(z.number().int().positive()),
     signers: SignerCascadeSchema,
   }).superRefine((plan, ctx) => {
-    // A plan of calls to existing addresses or address book entries needs no
-    // contract: an ownership handover, or create2 calls that carry their own
-    // initcode. A deploy step, or a call targeting one, needs a contract.
-    const callsOnly = plan.steps.length > 0 && plan.steps.every((step) => step.kind === 'call' && step.target.kind !== 'step' && Object.values(step.targetPerChain ?? {}).every((target) => target.kind !== 'step'));
+    // A plan of calls needs no contract when nothing in it is compiled: calls
+    // to existing addresses or address book entries (an ownership handover),
+    // create2 calls that carry their own initcode, and calls to the contracts
+    // those create2 calls create. A deploy step, or a call targeting one, needs
+    // a contract.
+    const initcodeStepIds = new Set(plan.steps.flatMap((step) => (step.kind === 'call' && step.create2 ? [step.id] : [])));
+    const noCompiledTarget = (target: { kind: string; stepId?: string }) => target.kind !== 'step' || initcodeStepIds.has(target.stepId!);
+    const callsOnly = plan.steps.length > 0 && plan.steps.every((step) => step.kind === 'call' && noCompiledTarget(step.target) && Object.values(step.targetPerChain ?? {}).every(noCompiledTarget));
     if (plan.contracts.length === 0 && !callsOnly) ctx.addIssue({ code: 'custom', message: 'at least one contract is required', path: ['contracts'] });
     if (plan.steps.length === 0) ctx.addIssue({ code: 'custom', message: 'at least one step is required', path: ['steps'] });
     if (plan.chains.length === 0) ctx.addIssue({ code: 'custom', message: 'at least one chain is required', path: ['chains'] });
