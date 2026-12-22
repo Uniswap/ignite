@@ -34,7 +34,7 @@ import { triggerToast } from '../../../store/middleware/toastListener';
 import InstallPluginDialog from '../../../components/plugins/InstallPluginDialog';
 import { selectWorkflowDocument } from '../../../store/features/workflows/workflowsSlice';
 import RawCallData from '../components/RawCallData';
-import Create2CallSummary from '../components/Create2CallSummary';
+import Create2CallSummary, { CallValueLine } from '../components/Create2CallSummary';
 import { explorerAddressUrl } from '../../deployments/explorerLinks';
 import { getRepoName } from '../../../utils/repo';
 
@@ -402,9 +402,11 @@ export default function ReviewStep({ plan }: ReviewStepProps) {
                     args={step.args}
                     argsPerChain={step.argsPerChain}
                     stepLabel={(id) => stepLabels[id] ?? decodeUrlEncodingForDisplay(id)}
+                    value={step.value}
+                    valuePerChain={step.valuePerChain}
                   />
                 ) : (
-                  step.data && <RawCallData data={step.data} />
+                  step.data && <><CallValueLine value={step.value} valuePerChain={step.valuePerChain} /><RawCallData data={step.data} /></>
                 )}
               </div>
             ))}

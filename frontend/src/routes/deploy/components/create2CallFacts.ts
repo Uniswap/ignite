@@ -1,4 +1,4 @@
-import { keccak256, size, type Hex } from 'viem';
+import { formatEther, keccak256, size, type Hex } from 'viem';
 import type { Create2CallData } from '@ignite/api';
 
 export interface Create2CallFacts {
@@ -34,4 +34,21 @@ export function create2ArgDisplay(
     if (book && typeof book.name === 'string') return `book: ${book.name}`;
   }
   return JSON.stringify(value);
+}
+
+// Native value a raw step sends, as wei with its ether amount, so ETH leaving
+// with the transaction is visible. Empty when nothing is sent on any chain.
+export function callValueDisplay(
+  value: string | undefined,
+  valuePerChain: Record<string, string> | undefined
+): { global?: string; perChain: Array<{ chainId: string; display: string }> } {
+  const format = (wei: string) => {
+    try { return `${formatEther(BigInt(wei))} ETH (${wei} wei)`; }
+    catch { return `${wei} wei`; }
+  };
+  const sends = (wei: string | undefined) => wei !== undefined && wei !== '' && wei !== '0';
+  return {
+    ...(sends(value) ? { global: format(value!) } : {}),
+    perChain: Object.entries(valuePerChain ?? {}).flatMap(([chainId, wei]) => wei === value ? [] : [{ chainId, display: format(wei) }]),
+  };
 }
