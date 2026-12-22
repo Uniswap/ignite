@@ -143,7 +143,13 @@ export default function DeployWizardPage() {
     artifacts,
     retry: retryArtifact,
   } = useDeploymentArtifacts(draft.contracts);
+  // A workflow of calls only has no contracts to load.
+  const callsOnlyWorkflow =
+    Boolean(draft.workflowRef) &&
+    draft.contracts.length === 0 &&
+    draft.steps.length > 0;
   const contractsValid =
+    callsOnlyWorkflow ||
     draft.contracts.length > 0 &&
     draft.contracts.every(
       (contract) => artifactEntries[contract.id]?.status === 'ready'

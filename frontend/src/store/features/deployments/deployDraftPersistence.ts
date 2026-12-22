@@ -170,7 +170,8 @@ const PersistedDraftSchema = z.object({
 function invariantsHold(draft: DeployDraftState): boolean {
   // No contracts means no session: restoring chains/signers/name without
   // contracts would let dormant configuration leak into the next deployment.
-  if (draft.contracts.length === 0) return false;
+  // A workflow of calls only (an ownership handover) is a session without any.
+  if (draft.contracts.length === 0 && !(draft.workflowRef && draft.steps.length > 0)) return false;
   const contractIds = new Set(draft.contracts.map((contract) => contract.id));
   if (contractIds.size !== draft.contracts.length) return false;
   const deploySteps = draft.steps.filter((step) => step.kind === 'deploy');
