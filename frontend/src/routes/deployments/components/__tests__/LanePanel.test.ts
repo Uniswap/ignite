@@ -1,7 +1,7 @@
 // @ts-expect-error Vitest is supplied by the repository test command via npx.
 import { describe, expect, it } from 'vitest';
 import type { Lane, VerificationTask } from '@ignite/api';
-import { displayAttempt, splitLaneVerificationTasks } from '../LanePanel';
+import { displayAttempt, splitLaneVerificationTasks, stepCreatesContract } from '../LanePanel';
 
 const address = '0x0000000000000000000000000000000000000001';
 
@@ -20,6 +20,13 @@ const lane = {
 } as Lane;
 
 describe('LanePanel helpers', () => {
+  it('treats a raw initcode call as creating a contract, and other calls as not', () => {
+    expect(stepCreatesContract({ kind: 'call', create2: { mode: 'create', initcode: '0x60' } })).toBe(true);
+    expect(stepCreatesContract({ kind: 'call' })).toBe(false);
+    expect(stepCreatesContract({ kind: 'deploy' })).toBe(false);
+    expect(stepCreatesContract(undefined)).toBe(false);
+  });
+
   it('uses the last transaction-bearing attempt before the latest fallback', () => {
     const mined = { id: 'mined', startedAt: '2026-01-01', txHash: `0x${'1'.repeat(64)}`, gasUsed: '123456' };
     const latest = { id: 'latest', startedAt: '2026-01-02' };

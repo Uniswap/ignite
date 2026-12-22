@@ -73,6 +73,12 @@ function gasLabel(gasUsed: string): string {
   return gasUsed.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 
+// A raw initcode call creates a contract: the row shows what it created, not
+// the CREATE2 proxy it was sent to (or the null target in create mode).
+export function stepCreatesContract(step: { kind: string; create2?: unknown } | undefined): boolean {
+  return step?.kind === 'call' && Boolean(step.create2);
+}
+
 export function displayAttempt(attempts: Attempt[]): Attempt | undefined {
   return (
     [...attempts].reverse().find((attempt) => attempt.txHash) ?? attempts.at(-1)
@@ -204,6 +210,7 @@ export default function LanePanel({
           const strategy =
             planStep?.kind === 'deploy' ? planStep.strategy : undefined;
           const isDeploy = planStep?.kind === 'deploy';
+          const createsContract = stepCreatesContract(planStep);
           const title = isDeploy
             ? contractNames[planStep.contractId]
             : (planStep?.signature ?? decodeUrlEncodingForDisplay(step.stepId));
@@ -232,7 +239,7 @@ export default function LanePanel({
                   {title}
                   <span className="chip text-xs">{kindLabel}</span>
                 </div>
-                {planStep?.kind === 'call' && targetAddress && (
+                {planStep?.kind === 'call' && targetAddress && !createsContract && (
                   <div className="mono-data text-xs text-muted truncate">
                     {targetAddress}
                   </div>
@@ -241,7 +248,7 @@ export default function LanePanel({
                   {alreadyDeployed ? 'already deployed — skipped' : step.status}
                   {attempt?.gasUsed && ` · ${gasLabel(attempt.gasUsed)} gas`}
                 </div>
-                {isDeploy && (step.address || step.predictedAddress) && (
+                {(isDeploy || createsContract) && (step.address || step.predictedAddress) && (
                   <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
                     <span className="text-muted w-12">Address</span>
                     <CopyValue value={step.address ?? step.predictedAddress!} />
