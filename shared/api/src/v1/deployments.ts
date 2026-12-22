@@ -139,7 +139,10 @@ export interface CallStep {
 // or $ref pointers. The created address is predicted and recorded on the
 // step, so later steps can $ref it like any deploy step. `abi` describes the
 // created contract so later call steps can target this step by function.
-export interface Create2CallData { salt: Hex32; initcode: Hex; inputs?: Array<{ name: string; type: string }>; abi?: unknown[] }
+// mode 'create2' (default) sends salt ‖ initcode ‖ args to the CREATE2 proxy;
+// mode 'create' sends initcode ‖ args as a plain contract creation (no `to`),
+// the way the v2 Factory and UniversalRouter were deployed on past chains.
+export interface Create2CallData { mode?: 'create2' | 'create'; salt?: Hex32; initcode: Hex; inputs?: Array<{ name: string; type: string }>; abi?: unknown[] }
 export type Step = DeployStep | CallStep;
 
 export interface DeploymentPlan {
@@ -288,7 +291,8 @@ export function rawCallDataIssues(step: { data?: unknown } & Partial<Record<(typ
 }
 
 export const Create2CallDataSchema = z.object({
-  salt: Hex32Schema,
+  mode: z.enum(['create2', 'create']).optional(),
+  salt: Hex32Schema.optional(),
   initcode: RawCallDataSchema,
   inputs: z.array(z.object({ name: z.string().min(1), type: z.string().min(1) }).strict()).max(32).optional(),
   // ABI of the created contract, for calls that target this step.
@@ -301,6 +305,11 @@ export function create2CallIssues(step: { create2?: Create2CallData; target?: Ca
   if (step.create2 === undefined) return;
   for (const field of CREATE2_CALL_EXCLUSIVE_FIELDS)
     if (step[field] !== undefined) ctx.addIssue({ code: 'custom', message: `create2 is mutually exclusive with ${field}`, path: [field] });
+  const plainCreate = step.create2.mode === 'create';
+  if (!plainCreate && !step.create2.salt) ctx.addIssue({ code: 'custom', message: 'create2 mode requires a salt', path: ['create2', 'salt'] });
+  if (plainCreate && step.create2.salt) ctx.addIssue({ code: 'custom', message: 'create mode takes no salt', path: ['create2', 'salt'] });
+  // create mode sends no `to`; the target is still the CREATE2 proxy so the
+  // step validates the same way and can switch modes without other edits.
   const proxy = CREATE2_PROXY_ADDRESS.toLowerCase();
   const targets = [step.target, ...Object.values(step.targetPerChain ?? {})];
   if (targets.some((target) => !target || target.kind !== 'address' || target.address.toLowerCase() !== proxy))

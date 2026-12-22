@@ -986,7 +986,7 @@ async function validateCreate2(
   );
   // create2 calls also create through the proxy: they need the proxy check,
   // a prediction seeded into the lane, and an occupied-address check.
-  const create2Calls = plan.steps.filter((step): step is import('@ignite/api').CallStep => step.kind === 'call' && step.create2 !== undefined);
+  const create2Calls = plan.steps.filter((step): step is import('@ignite/api').CallStep => step.kind === 'call' && step.create2 !== undefined && step.create2.mode !== 'create');
   if (!deterministic.length && !create2Calls.length) return { item: success('No create2 steps') };
   const usesCreate2Proxy = create2Calls.length > 0 || deterministic.some((step) => step.strategy?.kind !== 'create3');
   const usesCreateX = deterministic.some((step) => step.strategy?.kind === 'create3');

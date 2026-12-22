@@ -215,7 +215,7 @@ export function callAbiItem(step: CallStep, chainId: number, frozenAbi?: unknown
 
 export function callStepData(step: CallStep, fn: AbiFunction | undefined, args: ArgValues): Hex {
   if (step.data !== undefined) return step.data;
-  if (step.create2) return concatHex([step.create2.salt, create2CallInitcode(step, args)]);
+  if (step.create2) return step.create2.mode === 'create' ? create2CallInitcode(step, args) : concatHex([step.create2.salt!, create2CallInitcode(step, args)]);
   return fn ? encodeFunctionData({ abi: [fn], functionName: fn.name, args: toConstructorArgs(fn.inputs, args, 'call') as never }) : '0x';
 }
 
@@ -233,7 +233,7 @@ export function create2CallInitcode(step: CallStep, args: ArgValues): Hex {
 /** Address the CREATE2 proxy creates for a create2 call with these resolved args. */
 export function create2CallAddress(step: CallStep, args: ArgValues, proxy: Hex): Hex {
   // Same derivation and formatting as a create2 deploy step's prediction.
-  return predictCreate2Address(step.create2!.salt, keccak256(create2CallInitcode(step, args)) as Hex32, proxy);
+  return predictCreate2Address(step.create2!.salt!, keccak256(create2CallInitcode(step, args)) as Hex32, proxy);
 }
 
 // Strategy a pointer target resolves with. A create2 call creates through the
@@ -241,7 +241,8 @@ export function create2CallAddress(step: CallStep, args: ArgValues, proxy: Hex):
 // deploy. Any other call step creates nothing and cannot be pointed at.
 function refTargetStrategy(step: Step): { kind: string } | undefined {
   if (step.kind === 'deploy') return step.strategy ?? { kind: 'create' };
-  return step.create2 ? { kind: 'create2' } : undefined;
+  if (!step.create2) return undefined;
+  return { kind: step.create2.mode === 'create' ? 'create' : 'create2' };
 }
 
 export function validateDependencies(plan: DeploymentPlan): void {
