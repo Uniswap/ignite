@@ -29,6 +29,7 @@ import {
 } from './callFunctionSignatures';
 import { stepSignerAddressOptions } from '../signerDisplay';
 import { explorerLookupOptions } from '../../../components/ExplorerLookup';
+import { workflowBookSourceKey } from '../addressBookEligibility';
 
 export function targetValue(target: CallTarget | undefined | null): string {
   return target?.kind === 'step'
@@ -112,7 +113,7 @@ export default function CallStepCard({ step, artifactData, onMove }: { step: Dra
       label: chains.find((chain) => chain.chainId === chainId)?.name ?? String(chainId),
     }))
   );
-  const addressBookProps = { selectedChainIds: draft.chains, contextualBookSourceKey: draft.workflowRef && !draft.workflowRef.local ? `repo:${draft.workflowRef.repoPathOrUrl}` : 'local', allowBookLink: true, chains };
+  const addressBookProps = { selectedChainIds: draft.chains, contextualBookSourceKey: workflowBookSourceKey(draft.workflowRef), allowBookLink: true, chains };
   const explorerOptions = explorerLookupOptions(chains, draft.chains);
   const targetStepId = step.target?.kind === 'step' ? step.target.stepId : undefined;
   const targetDeploy = targetStepId ? draft.steps.find((item) => item.id === targetStepId && item.kind === 'deploy') : undefined;
