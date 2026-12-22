@@ -244,4 +244,18 @@ describe('deployment artifact renderer', () => {
     expect(step.strategy).toEqual({ kind: 'plugin', pluginId: 'hook', salt, predictedAddress: '0x0000000000000000000000000000000000000020', notes: ['flags 0x2080'] });
     expect(step.pointers).toEqual([{ path: 'args.owner', stepId: 'box', address: '0x0000000000000000000000000000000000000010' }]);
   });
+
+  // A create-mode call sends no `to`, so the artifact reports the contract it created.
+  it('reports the created address as the call target of a create-mode create2 call', async () => {
+    const { CREATE2_PROXY_ADDRESS, DeploymentArtifactSchema } = await import('@ignite/api');
+    const record = run(); const created = '0x0000000000000000000000000000000000000030' as const;
+    record.plan.steps = [{ id: 'v2', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, create2: { mode: 'create', initcode: '0x6000' } }];
+    record.lanes['1'].steps = [{
+      stepId: 'v2', status: 'confirmed', address: created,
+      attempts: [{ id: 'a', startedAt: record.createdAt, txHash: '0x1234', expected: { to: null, value: '0', dataHash: `0x${'11'.repeat(32)}` } }],
+    }];
+    const artifact = renderArtifact(record);
+    expect(artifact.lanes['1'].steps[0]).toMatchObject({ kind: 'call', address: created, call: { target: created, targetSource: 'literal' } });
+    expect(DeploymentArtifactSchema.safeParse(artifact).success).toBe(true);
+  });
 });

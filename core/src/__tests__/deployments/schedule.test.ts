@@ -95,6 +95,26 @@ describe('execution schedule', () => {
       expect((entries[1]!.data as string).toLowerCase()).toContain(factory);
     });
 
+    it('create mode sends initcode and args with no to at the nonce-derived address, and advances the nonce', () => {
+      const createPlan: DeploymentPlan = { ...plan, steps: [
+        { id: 'first', kind: 'deploy', contractId: 'c' },
+        { id: 'v2', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, create2: { mode: 'create', initcode, inputs: [{ name: 'feeToSetter', type: 'address' }] }, args: { feeToSetter: owner } },
+        { id: 'after', kind: 'deploy', contractId: 'c' },
+        { id: 'router', kind: 'call', target: { kind: 'address', address: from }, signature: 'setFactory(address factory)', args: { factory: { $ref: { kind: 'step', stepId: 'v2' } } } },
+      ] };
+      const createSigners = new Map<string, `0x${string}`>([['first', from], ['v2', from], ['after', from], ['router', from]]);
+      const creates = computeCreateAddresses(createPlan, frozen, 1, createSigners, new Map([[from, 5]]));
+      const v2Address = getContractAddress({ from, nonce: 6n });
+      expect(creates.get('first')).toBe(getContractAddress({ from, nonce: 5n }));
+      expect(creates.get('v2')).toBe(v2Address);
+      expect(creates.get('after')).toBe(getContractAddress({ from, nonce: 7n }));
+      expect(predictPlanAddresses(createPlan, frozen, 1).v2).toBeUndefined();
+      const entries = buildSchedule(createPlan, frozen, 1, { signers: createSigners, createAddresses: creates });
+      expect(entries[1]).toMatchObject({ stepId: 'v2', kind: 'tx', to: null, data: expected(owner).full, address: v2Address });
+      expect(entries[1]).not.toHaveProperty('predictedAddress');
+      expect((entries[3]!.data as string).toLowerCase()).toContain(v2Address.slice(2).toLowerCase());
+    });
+
     it('fails loudly when an input has no argument', () => {
       const missing: DeploymentPlan = { ...plan, steps: [{ id: 'v2', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, create2: { salt, initcode, inputs: [{ name: 'feeToSetter', type: 'address' }] } }] };
       expect(() => buildSchedule(missing, frozen, 1, { signers })).toThrow(/missing argument feeToSetter/);
