@@ -768,4 +768,34 @@ describe('storageSlotChanges', () => {
     expect(getTransactionCount).toHaveBeenCalledWith(expect.objectContaining({ blockNumber: 123n }));
     expect(trace).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ stepId: 'deploy-token' })]), 'deploy-token');
   });
+
+  // The storage trace took the draft plan as is, so a book call target failed
+  // with BOOK_TARGET_UNRESOLVED and a handover review never loaded its storage.
+  it('resolves book pointers with the workflow binding before building the schedule', async () => {
+    const target = '0x00000000000000000000000000000000000000aa' as const;
+    const trace = vi.fn(async () => ({ storage: {} }));
+    const draft = plan();
+    draft.steps.push({ id: 'pause', kind: 'call', target: { kind: 'book', name: 'safe' }, signature: 'pause()' });
+    const binding = { repoPathOrUrl: '/repo' };
+    const resolveBookPointers = vi.fn(async (candidate: DeploymentPlan) => {
+      const resolved = globalThis.structuredClone(candidate);
+      const call = resolved.steps.find((step) => step.id === 'pause')!;
+      if (call.kind === 'call') call.target = { kind: 'address', address: target };
+      return { plan: resolved };
+    });
+    await expect(storageSlotChanges(draft, { '1': 'rpc-1' }, 1, 'pause', undefined, {
+      profileId: 'p1',
+      bookBinding: binding,
+      resolveBookPointers,
+      freezeContractTypes: vi.fn(async () => ({})),
+      freezeInputs: vi.fn(async () => frozen),
+      resolveRpcEndpoint: vi.fn(async () => ({ id: 'rpc-1', url: 'https://rpc.example/secret' })),
+      listAccounts: vi.fn(async () => [{ pluginId: 'key', name: 'Key', state: 'ok', accounts: [{ id: 'account', address: ADDRESS }] }]),
+      createClient: vi.fn(() => ({ estimateGas: async () => 0n, getBalance: async () => 0n, estimateFeesPerGas: async () => ({}), getTransactionCount: async () => 0, getCode: async () => '0x' as `0x${string}` })),
+      deploymentTypes: { prepare: vi.fn(), list: vi.fn(), validate: vi.fn() },
+      makeForkRunner: vi.fn(async () => ({ run: vi.fn(), storageSlotChanges: trace })),
+    } as never)).resolves.toEqual({ storage: {} });
+    expect(resolveBookPointers).toHaveBeenCalledWith(draft, frozen, 'p1', binding);
+    expect(trace).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ stepId: 'pause', to: target })]), 'pause');
+  });
 });

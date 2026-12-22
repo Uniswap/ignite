@@ -17,6 +17,7 @@ import { eligiblePointerSteps } from '../pointerEligibility';
 import { stepSignerAddressOptions } from '../signerDisplay';
 import { explorerLookupOptions } from '../../../components/ExplorerLookup';
 import { decodeUrlEncodingForDisplay } from '../../../utils/displayText';
+import { workflowBookSourceKey } from '../addressBookEligibility';
 
 type AbiFunctionLike = { type?: string; name?: string; inputs?: AbiInput[]; stateMutability?: string };
 type Encode = { $encode: { contractId: string; fn: string; args?: Record<string, unknown> } };
@@ -67,7 +68,7 @@ export default function WrapperStepCard({ step, implementationAbi, onMove }: { s
       label: chains.find((chain) => chain.chainId === chainId)?.name ?? String(chainId),
     }))
   );
-  const addressBookProps = { selectedChainIds: draft.chains, contextualBookSourceKey: draft.workflowRef && !draft.workflowRef.local ? `repo:${draft.workflowRef.repoPathOrUrl}` : 'local', allowBookLink: true, chains };
+  const addressBookProps = { selectedChainIds: draft.chains, contextualBookSourceKey: workflowBookSourceKey(draft.workflowRef), allowBookLink: true, chains };
   const explorerOptions = explorerLookupOptions(chains, draft.chains);
   const setInitializer = (signature: string) => {
     if (!initializerArg) return;

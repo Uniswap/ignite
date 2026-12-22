@@ -207,6 +207,24 @@ describe('book pointer resolution', () => {
     ]);
   });
 
+  it('resolves $book in the args of a raw initcode step into its create2 inputs', async () => {
+    const raw: DeploymentPlan = {
+      ...plan(address),
+      steps: [{
+        id: 'factory',
+        kind: 'call',
+        target: { kind: 'address', address: '0x4e59b44847b379578588920cA78FbF26c0B4956C' },
+        create2: { salt: `0x${'0'.repeat(64)}`, initcode: '0x6000', inputs: [{ name: 'feeToSetter', type: 'address' }] },
+        args: { feeToSetter: { $book: { name: 'treasury' } } },
+      }],
+    };
+    const result = await resolveBookPointers(raw, frozen, 'profile', undefined, { books });
+    const step = result.plan.steps[0]!;
+    expect(step.argsPerChain?.['1']).toEqual({ feeToSetter: address });
+    expect((step.argsPerChain?.['10'] as { feeToSetter: string }).feeToSetter.toLowerCase()).toBe('0x876543210fedcba9876543210fedcba987654321');
+    expect(result.bookResolutions?.['1']).toContainEqual(expect.objectContaining({ stepId: 'factory', argPath: 'args.feeToSetter', entry: 'treasury' }));
+  });
+
   // Handover calls target contracts that already exist; a book target names
   // them per chain instead of a placeholder deploy step.
   describe('book call targets', () => {

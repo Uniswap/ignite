@@ -142,7 +142,7 @@ describe('run address book generation', () => {
         { stepId: 'set-owner', status: 'confirmed', attempts: [] },
       ] } },
     } as unknown as RunRecord;
-    expect(addressBookCandidatesFromRun(run)).toMatchObject([{ stepId: 'v2-factory', name: 'v2-factory', entry: { name: 'v2-factory', address: one } }]);
+    expect(addressBookCandidatesFromRun(run)).toMatchObject([{ stepId: 'v2-factory', name: 'v2-factory', entry: { name: 'v2-factory', perChain: { '1': one } } }]);
   });
 
   it('still collapses to global when every plan chain confirmed the same address', () => {
@@ -153,5 +153,13 @@ describe('run address book generation', () => {
       lanes: { '1': confirmed, '10': confirmed },
     } as unknown as RunRecord;
     expect(addressBookCandidatesFromRun(run)[0]?.entry).toEqual({ name: 'vault', address: one });
+  });
+  it('keeps a single-chain run per chain even though every plan chain confirmed', () => {
+    const one = '0x1111111111111111111111111111111111111111' as const;
+    const run = {
+      plan: { chains: [1], contracts: [{ id: 'a', contractName: 'Vault' }], steps: [{ id: 'deploy-a', kind: 'deploy', contractId: 'a' }] },
+      lanes: { '1': { steps: [{ stepId: 'deploy-a', status: 'confirmed', address: one, attempts: [] }] } },
+    } as unknown as RunRecord;
+    expect(addressBookCandidatesFromRun(run)[0]?.entry).toEqual({ name: 'vault', perChain: { '1': one } });
   });
 });

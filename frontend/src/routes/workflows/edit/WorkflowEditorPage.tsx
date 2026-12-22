@@ -21,6 +21,7 @@ import {
 } from '../../../store/features/workflows/workflowsSlice';
 import SourceRow from './components/SourceRow';
 import RemoveCascadeDialog from './components/RemoveCascadeDialog';
+import { workflowBookSourceKey } from '../../deploy/addressBookEligibility';
 
 type PendingRemove = ReturnType<typeof cascadeRemoveSource> | null;
 
@@ -356,7 +357,7 @@ export default function WorkflowEditorPage() {
                 )
               }
               removingSourceIds={removingSourceId ? [removingSourceId] : []}
-              contextualBookSourceKey={`repo:${repoPathOrUrl}`}
+              contextualBookSourceKey={workflowBookSourceKey({ repoPathOrUrl, local })}
               onRemove={() => {
                 setRemovingSourceId(source.id);
                 setPendingRemove(cascadeRemoveSource(draft, source.id));

@@ -1,5 +1,5 @@
 import type { ArgValues, Create2CallData } from '@ignite/api';
-import { create2ArgDisplay, create2CallFacts } from './create2CallFacts';
+import { callValueDisplay, create2ArgDisplay, create2CallFacts } from './create2CallFacts';
 
 // Read-only summary of a create2 call: the initcode is fixed bytes, so it is
 // identified by size and hash rather than decoded.
@@ -9,12 +9,16 @@ export default function Create2CallSummary({
   argsPerChain,
   stepLabel,
   showArgs = true,
+  value,
+  valuePerChain,
 }: {
   create2: Create2CallData;
   args?: ArgValues;
   argsPerChain?: Record<string, Partial<ArgValues>>;
   stepLabel: (stepId: string) => string;
   showArgs?: boolean;
+  value?: string;
+  valuePerChain?: Record<string, string>;
 }) {
   const facts = create2CallFacts(create2);
   const inputs = create2.inputs ?? [];
@@ -44,6 +48,7 @@ export default function Create2CallSummary({
           <span className="mono-data break-all">{facts.initcodeHash}</span>
         </span>
       </div>
+      <CallValueLine value={value} valuePerChain={valuePerChain} />
       {showArgs && inputs.length > 0 && (
         <div className="grid gap-1">
           {inputs.map((input) => (
@@ -67,6 +72,21 @@ export default function Create2CallSummary({
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+/** The native value a raw step sends, global and per chain; nothing when zero. */
+export function CallValueLine({ value, valuePerChain }: { value?: string; valuePerChain?: Record<string, string> }) {
+  const display = callValueDisplay(value, valuePerChain);
+  if (!display.global && !display.perChain.length) return null;
+  return (
+    <div className="flex flex-wrap gap-x-2 gap-y-1 min-w-0 text-sm">
+      <span className="text-muted">Sends value</span>
+      {display.global && <span className="mono-data break-all">{display.global}</span>}
+      {display.perChain.map((entry) => (
+        <span key={entry.chainId} className="chip">chain {entry.chainId}: {entry.display}</span>
+      ))}
     </div>
   );
 }

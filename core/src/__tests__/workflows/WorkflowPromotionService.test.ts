@@ -317,6 +317,8 @@ describe('WorkflowPromotionService', () => {
   it('keeps masked run literals and previews pointer behavior per chain', async () => {
     const pointerAddress = '0x1111111111111111111111111111111111111111' as const; const maskedAddress = '0x3333333333333333333333333333333333333333' as const;
     const run = promotedRun(); run.plan.chains = [1, 10, 137];
+    run.bookPlan = globalThis.structuredClone(run.plan);
+    run.bookPlan.steps = [{ id: 'deploy-pinned', kind: 'deploy', contractId: 'pinned', args: { owner: { $book: { name: 'owner' } } }, argsPerChain: { '137': { owner: maskedAddress } } }];
     run.plan.steps = [{ id: 'deploy-pinned', kind: 'deploy', contractId: 'pinned', args: {}, argsPerChain: { '1': { owner: pointerAddress }, '10': { owner: pointerAddress }, '137': { owner: maskedAddress } } }];
     run.bookResolutions = { '1': [{ stepId: 'deploy-pinned', argPath: 'args.owner', entry: 'owner', address: pointerAddress, source: 'local', bookHash: HASH }], '10': [{ stepId: 'deploy-pinned', argPath: 'args.owner', entry: 'owner', address: pointerAddress, source: 'local', bookHash: HASH }] };
     const service = makeService({ getRun: async () => run }); const target = { repoPathOrUrl: '/target', name: 'masked-run' };
@@ -339,6 +341,8 @@ describe('WorkflowPromotionService', () => {
 
   it('rehydrates array provenance paths without creating bracket-named properties', async () => {
     const owner = '0x1111111111111111111111111111111111111111' as const; const run = promotedRun(); run.plan.chains = [1, 10];
+    run.bookPlan = globalThis.structuredClone(run.plan);
+    run.bookPlan.steps = [{ id: 'deploy-pinned', kind: 'deploy', contractId: 'pinned', args: { owners: [] }, argsPerChain: { '1': { owners: [{ $book: { name: 'owner' } }] }, '10': { owners: [{ $book: { name: 'owner' } }] } } }];
     run.plan.steps = [{ id: 'deploy-pinned', kind: 'deploy', contractId: 'pinned', args: { owners: [] }, argsPerChain: { '1': { owners: [owner] }, '10': { owners: [owner] } } }];
     run.bookResolutions = { '1': [{ stepId: 'deploy-pinned', argPath: 'args.owners[0]', entry: 'owner', address: owner, source: 'local', bookHash: HASH }], '10': [{ stepId: 'deploy-pinned', argPath: 'args.owners[0]', entry: 'owner', address: owner, source: 'local', bookHash: HASH }] };
     const service = makeService({ getRun: async () => run }); const target = { repoPathOrUrl: '/target', name: 'array-run' }; const preview = await service.promote({ mode: 'preview', target, runId: run.id }, 'p1');
@@ -349,22 +353,26 @@ describe('WorkflowPromotionService', () => {
 
   it('restores a frozen book call target to a book target when promoting a run', async () => {
     const owner = '0x1111111111111111111111111111111111111111' as const; const run = promotedRun(); run.plan.chains = [1, 10];
+    run.bookPlan = globalThis.structuredClone(run.plan);
+    run.bookPlan.steps = [{ id: 'call-book', kind: 'call', target: { kind: 'book', name: 'safe' }, signature: 'pause()' }];
     run.plan.steps = [{ id: 'call-book', kind: 'call', target: { kind: 'address', address: owner }, targetPerChain: { '1': { kind: 'address', address: owner }, '10': { kind: 'address', address: owner } }, signature: 'pause()' }];
     run.bookResolutions = { '1': [{ stepId: 'call-book', argPath: 'target', entry: 'safe', address: owner, source: 'local', bookHash: HASH }], '10': [{ stepId: 'call-book', argPath: 'target', entry: 'safe', address: owner, source: 'local', bookHash: HASH }] };
     const service = makeService({ getRun: async () => run }); const target = { repoPathOrUrl: '/target', name: 'book-target-run' };
     const preview = await service.promote({ mode: 'preview', target, runId: run.id }, 'p1');
-    expect(preview.referencedEntries).toEqual([expect.objectContaining({ name: 'safe', entry: { name: 'safe', address: owner }, promotedUses: [{ stepId: 'call-book', argPath: 'target', chains: { '1': { behavior: 'pointer', address: owner }, '10': { behavior: 'pointer', address: owner } } }] })]);
+    expect(preview.referencedEntries).toEqual([expect.objectContaining({ name: 'safe', entry: { name: 'safe', perChain: { '1': owner, '10': owner } }, promotedUses: [{ stepId: 'call-book', argPath: 'target', chains: { '1': { behavior: 'pointer', address: owner }, '10': { behavior: 'pointer', address: owner } } }] })]);
     await service.promote({ mode: 'apply', previewId: preview.previewId, target, runId: run.id, hooks: [] }, 'p1');
     const step = (JSON.parse(files.get('ignite/workflows/book-target-run.json')!) as WorkflowDocument).steps[0]!;
     expect(step).toMatchObject({ kind: 'call', target: { kind: 'book', name: 'safe' } });
     expect(step).not.toHaveProperty('targetPerChain');
     expect(step).not.toHaveProperty('args.target');
-    expect(JSON.parse(files.get('ignite/addressbook.json')!)).toMatchObject({ entries: [{ name: 'safe', address: owner }] });
+    expect(JSON.parse(files.get('ignite/addressbook.json')!)).toMatchObject({ entries: [{ name: 'safe', perChain: { '1': owner, '10': owner } }] });
   });
 
   it('keeps a masked chain literal when a run froze a per-chain book target', async () => {
     const owner = '0x1111111111111111111111111111111111111111' as const; const other = '0x3333333333333333333333333333333333333333' as const;
     const run = promotedRun(); run.plan.chains = [1, 10];
+    run.bookPlan = globalThis.structuredClone(run.plan);
+    run.bookPlan.steps = [{ id: 'call-book', kind: 'call', target: { kind: 'address', address: other }, targetPerChain: { '10': { kind: 'book', name: 'safe' } }, signature: 'pause()' }];
     run.plan.steps = [{ id: 'call-book', kind: 'call', target: { kind: 'address', address: other }, targetPerChain: { '10': { kind: 'address', address: owner } }, signature: 'pause()' }];
     run.bookResolutions = { '10': [{ stepId: 'call-book', argPath: 'target', entry: 'safe', address: owner, source: 'local', bookHash: HASH }] };
     const service = makeService({ getRun: async () => run }); const target = { repoPathOrUrl: '/target', name: 'book-target-chain' };
@@ -475,10 +483,98 @@ describe('WorkflowPromotionService', () => {
     const target = { repoPathOrUrl: '/target', name: 'partial' };
     const preview = await service.promote({ mode: 'preview', target, plan: pointerPlan }, 'p1');
     await expect(service.promote({ mode: 'apply', previewId: preview.previewId, target, plan: pointerPlan, hooks: [], adoptRunIds: [run.id] }, 'p1'))
-      .rejects.toMatchObject({ code: 'PROMOTION_ROLLBACK_INCOMPLETE', message: expect.stringContaining('ignite/workflows/partial.json') });
+      .rejects.toMatchObject({ code: 'PROMOTION_ROLLBACK_INCOMPLETE', statusCode: 500, message: expect.stringMatching(/artifact write failed[\s\S]*ignite\/workflows\/partial\.json/) });
     expect(restored).toEqual(['ignite/workflows/partial.json', 'ignite/addressbook.json']);
     expect(files.get('ignite/addressbook.json')).toBe(priorBook);
   });
+
+  // A run on some chains used to copy a global entry when every run chain
+  // resolved the same address, so the copy resolved on chains it never had.
+  it('copies a run-referenced entry per chain even when it was per chain in the source book', async () => {
+    const a = '0x1111111111111111111111111111111111111111' as const;
+    const run = bookRun([1], [{ id: 'call', kind: 'call', target: { kind: 'book', name: 'gov' }, signature: 'pause()' }], [{ id: 'call', kind: 'call', target: { kind: 'address', address: a }, targetPerChain: { '1': { kind: 'address', address: a } }, signature: 'pause()' }], { '1': [res('call', 'target', 'gov', a)] });
+    const { preview, document, book } = await promoteRun(run, 'single-chain');
+    expect(preview.referencedEntries[0]?.entry).toEqual({ name: 'gov', perChain: { '1': a } });
+    expect(book.entries).toEqual([{ name: 'gov', perChain: { '1': a } }]);
+    expect(document.steps[0]).toMatchObject({ target: { kind: 'book', name: 'gov' } });
+  });
+
+  it('keeps a global literal next to per-chain pointer overrides', async () => {
+    const a = '0x1111111111111111111111111111111111111111' as const; const b = '0x2222222222222222222222222222222222222222' as const; const c = '0x3333333333333333333333333333333333333333' as const;
+    const run = bookRun([1, 10, 137],
+      [{ id: 'deploy-pinned', kind: 'deploy', contractId: 'pinned', args: { owner: c }, argsPerChain: { '1': { owner: { $book: { name: 'gov' } } }, '10': { owner: { $book: { name: 'gov' } } } } }],
+      [{ id: 'deploy-pinned', kind: 'deploy', contractId: 'pinned', args: { owner: c }, argsPerChain: { '1': { owner: a }, '10': { owner: b } } }],
+      { '1': [res('deploy-pinned', 'args.owner', 'gov', a)], '10': [res('deploy-pinned', 'args.owner', 'gov', b)] });
+    const { preview, document } = await promoteRun(run, 'global-literal');
+    expect(preview.referencedEntries[0]?.promotedUses?.[0]?.chains['137']).toEqual({ behavior: 'kept-literal', address: c });
+    expect(document.steps[0]).toEqual(expect.objectContaining({ args: { owner: c }, argsPerChain: { '1': { owner: { $book: { name: 'gov' } } }, '10': { owner: { $book: { name: 'gov' } } } } }));
+  });
+
+  it('keeps the other arguments of a per-chain override that holds a pointer', async () => {
+    const a = '0x1111111111111111111111111111111111111111' as const; const c = '0x3333333333333333333333333333333333333333' as const;
+    const run = bookRun([1, 10],
+      [{ id: 'deploy-pinned', kind: 'deploy', contractId: 'pinned', args: { owner: c, fee: '3' }, argsPerChain: { '1': { owner: { $book: { name: 'gov' } }, fee: '5' } } }],
+      [{ id: 'deploy-pinned', kind: 'deploy', contractId: 'pinned', args: { owner: c, fee: '3' }, argsPerChain: { '1': { owner: a, fee: '5' } } }],
+      { '1': [res('deploy-pinned', 'args.owner', 'gov', a)] });
+    const { document } = await promoteRun(run, 'override-args');
+    expect(document.steps[0]).toEqual(expect.objectContaining({ args: { owner: c, fee: '3' }, argsPerChain: { '1': { owner: { $book: { name: 'gov' } }, fee: '5' } } }));
+  });
+
+  it('keeps every element of a global array that holds a pointer', async () => {
+    const a = '0x1111111111111111111111111111111111111111' as const; const b = '0x2222222222222222222222222222222222222222' as const; const c = '0x3333333333333333333333333333333333333333' as const;
+    const run = bookRun([1],
+      [{ id: 'deploy-pinned', kind: 'deploy', contractId: 'pinned', args: { owners: [{ $book: { name: 'gov' } }, b, c] } }],
+      [{ id: 'deploy-pinned', kind: 'deploy', contractId: 'pinned', args: { owners: [b, c] }, argsPerChain: { '1': { owners: [a, b, c] } } }],
+      { '1': [res('deploy-pinned', 'args.owners[0]', 'gov', a)] });
+    const { document } = await promoteRun(run, 'array-global');
+    expect(document.steps[0]).toMatchObject({ args: { owners: [{ $book: { name: 'gov' } }, b, c] } });
+    expect(document.steps[0]).not.toHaveProperty('argsPerChain.1');
+  });
+
+  // "Edit and retry" changes run.plan but not run.bookResolutions, so a
+  // corrected target must win over the stale resolution.
+  it('keeps a literal that edit-and-retry changed away from the resolved address', async () => {
+    const a1 = '0x1111111111111111111111111111111111111111' as const; const wrong = '0x2222222222222222222222222222222222222222' as const; const fixed = '0x4444444444444444444444444444444444444444' as const;
+    const run = bookRun([1, 10],
+      [{ id: 'call', kind: 'call', target: { kind: 'book', name: 'gov' }, signature: 'pause()' }],
+      [{ id: 'call', kind: 'call', target: { kind: 'address', address: a1 }, targetPerChain: { '1': { kind: 'address', address: a1 }, '10': { kind: 'address', address: fixed } }, signature: 'pause()' }],
+      { '1': [res('call', 'target', 'gov', a1)], '10': [res('call', 'target', 'gov', wrong)] });
+    const { preview, document, book } = await promoteRun(run, 'edited');
+    expect(preview.referencedEntries[0]?.promotedUses?.[0]?.chains).toEqual({ '1': { behavior: 'pointer', address: a1 }, '10': { behavior: 'kept-literal', address: fixed } });
+    expect(document.steps[0]).toMatchObject({ target: { kind: 'book', name: 'gov' }, targetPerChain: { '10': { kind: 'address', address: fixed } } });
+    expect(book.entries).toEqual([{ name: 'gov', perChain: { '1': a1 } }]);
+    expect(JSON.stringify(book)).not.toContain(wrong);
+  });
+
+  it('keeps an edited argument literal and drops an entry no pointer still uses', async () => {
+    const wrong = '0x2222222222222222222222222222222222222222' as const; const fixed = '0x4444444444444444444444444444444444444444' as const;
+    const run = bookRun([1],
+      [{ id: 'deploy-pinned', kind: 'deploy', contractId: 'pinned', args: { owner: { $book: { name: 'gov' } } } }],
+      [{ id: 'deploy-pinned', kind: 'deploy', contractId: 'pinned', args: {}, argsPerChain: { '1': { owner: fixed } } }],
+      { '1': [res('deploy-pinned', 'args.owner', 'gov', wrong)] });
+    const { preview, document } = await promoteRun(run, 'edited-arg');
+    expect(preview.referencedEntries).toEqual([]);
+    expect(document.steps[0]).toMatchObject({ argsPerChain: { '1': { owner: fixed } } });
+    expect(JSON.stringify(document)).not.toContain('$book');
+    expect(files.has('ignite/addressbook.json')).toBe(false);
+  });
+
+  function res(stepId: string, argPath: string, entry: string, address: `0x${string}`) {
+    return { stepId, argPath, entry, address, source: 'local' as const, bookHash: HASH };
+  }
+  function bookRun(chains: number[], submitted: DeploymentPlan['steps'], resolved: DeploymentPlan['steps'], resolutions: NonNullable<RunRecord['bookResolutions']>): RunRecord {
+    const run = promotedRun(); run.plan.chains = chains;
+    run.bookPlan = { ...globalThis.structuredClone(run.plan), steps: submitted };
+    run.plan.steps = resolved; run.bookResolutions = resolutions;
+    return run;
+  }
+  async function promoteRun(run: RunRecord, name: string) {
+    const service = makeService({ getRun: async () => run }); const target = { repoPathOrUrl: '/target', name };
+    const preview = await service.promote({ mode: 'preview', target, runId: run.id }, 'p1');
+    await service.promote({ mode: 'apply', previewId: preview.previewId, target, runId: run.id, hooks: [] }, 'p1');
+    const raw = files.get('ignite/addressbook.json');
+    return { preview, document: JSON.parse(files.get(`ignite/workflows/${name}.json`)!) as WorkflowDocument, book: (raw ? JSON.parse(raw) : { entries: [] }) as { entries: unknown[] } };
+  }
 
   function makeService(overrides: Partial<WorkflowPromotionServiceDeps> = {}) {
     return new WorkflowPromotionService({

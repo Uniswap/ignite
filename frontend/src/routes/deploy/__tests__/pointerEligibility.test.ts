@@ -171,6 +171,24 @@ describe('eligiblePointerSteps', () => {
     expect(options.map((option) => option.stepId)).not.toContain('later-factory');
   });
 
+  it('offers an earlier raw initcode call as a deploy or call argument pointer, and shows a later one as unavailable', () => {
+    const state = draft();
+    const create2 = { salt: `0x${'0'.repeat(64)}` as `0x${string}`, initcode: '0x60' as `0x${string}`, abi: [] };
+    state.steps.splice(1, 0,
+      { id: 'factory', kind: 'call', target: { kind: 'address', address: '0x4e59b44847b379578588920cA78FbF26c0B4956C' }, create2 },
+      { id: 'call', kind: 'call', target: null },
+    );
+    state.steps.push({ id: 'later-factory', kind: 'call', target: { kind: 'address', address: '0x4e59b44847b379578588920cA78FbF26c0B4956C' }, create2 });
+
+    const deployOptions = eligiblePointerSteps(state, 'deploy-B');
+    expect(deployOptions).toContainEqual({ stepId: 'factory', label: 'factory' });
+    expect(deployOptions).toContainEqual({ stepId: 'later-factory', label: 'later-factory', disabledReason: 'Later raw initcode step, lands after this deployment' });
+    const callOptions = callArgumentPointerSteps(state, 'call');
+    expect(callOptions).toContainEqual({ stepId: 'factory', label: 'factory' });
+    expect(callOptions).toContainEqual({ stepId: 'later-factory', label: 'later-factory', disabledReason: 'Later raw initcode step, lands after this call' });
+    expect(callOptions.map((option) => option.stepId)).not.toContain('call');
+  });
+
   it('explains why later call targets are unavailable but permits static deterministic argument pointers', () => {
     const state = draft();
     state.steps.splice(1, 0, { id: 'call', kind: 'call', target: null });

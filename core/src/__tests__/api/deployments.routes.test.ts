@@ -107,6 +107,41 @@ describe('deployment route handlers', () => {
     });
   });
 
+  // prepareDeploymentStep took the draft as is, so a $book constructor
+  // argument failed with ARG_TYPE_MISMATCH where a literal worked.
+  it('resolves book pointers with the workflow binding before preparing', async () => {
+    const owner = '0x00000000000000000000000000000000000000aa' as const;
+    const withOwner = { c: { ...frozen.c, abi: [{ type: 'constructor', inputs: [{ name: 'owner', type: 'address' }] }] } };
+    const resolveBookPointers = vi.fn(async (candidate: { steps: Array<{ args?: Record<string, unknown> }> }) => {
+      const resolved = globalThis.structuredClone(candidate);
+      resolved.steps[0]!.args = { owner };
+      return { plan: resolved };
+    });
+    const handlers = createDeploymentHandlers({
+      engine: { launch: vi.fn(), resolveLane: vi.fn(), resume: vi.fn(), abort: vi.fn() } as never,
+      getProfileManager: async () => ({ getCurrentProfile: () => 'one' }),
+      freezeInputs: vi.fn(async () => withOwner as never),
+      resolveBookPointers: resolveBookPointers as never,
+    });
+    const salt = `0x${'11'.repeat(32)}` as Hex;
+    const body = { ...prepareBody({ kind: 'create2', salt }), workflow: { repoPathOrUrl: '/repo' } };
+    body.steps[0] = { ...body.steps[0]!, args: { owner: { $book: { name: 'gov' } } } } as never;
+    const res = reply();
+    await handlers.prepareDeploymentStep(request(body) as never, res);
+    expect(res.statusCode).toBe(200);
+    expect(resolveBookPointers).toHaveBeenCalledWith(expect.objectContaining({ chains: [1] }), withOwner, 'one', { repoPathOrUrl: '/repo' });
+    const literal = await createDeploymentHandlers({
+      engine: { launch: vi.fn(), resolveLane: vi.fn(), resume: vi.fn(), abort: vi.fn() } as never,
+      getProfileManager: async () => ({ getCurrentProfile: () => 'one' }),
+      freezeInputs: vi.fn(async () => withOwner as never),
+    });
+    const literalRes = reply();
+    const literalBody = prepareBody({ kind: 'create2', salt });
+    literalBody.steps[0] = { ...literalBody.steps[0]!, args: { owner } } as never;
+    await literal.prepareDeploymentStep(request(literalBody) as never, literalRes);
+    expect(res.body).toEqual(literalRes.body);
+  });
+
   it('prepares a create3 preview from the submitted signer', async () => {
     const handlers = createDeploymentHandlers({
       engine: { launch: vi.fn(), resolveLane: vi.fn(), resume: vi.fn(), abort: vi.fn() } as never,

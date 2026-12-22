@@ -11,6 +11,7 @@ import {
   setSaltPerChain,
   setStrategy,
   storePrepared,
+  draftBookBinding,
 } from '../../../store/features/deployments/deployDraftSlice';
 import { draftToPlanFragment } from '../planFromDraft';
 import { replaceIdsForDisplay } from '../../../utils/displayText';
@@ -99,6 +100,7 @@ export default function StrategySection({ stepId }: { stepId: string }) {
           stepId,
           chainIds: staticChains,
           signers: draft.signers,
+          ...(draftBookBinding(draft) ? { workflow: draftBookBinding(draft) } : {}),
         },
       });
       if (!('data' in response)) throw new Error(response.message);

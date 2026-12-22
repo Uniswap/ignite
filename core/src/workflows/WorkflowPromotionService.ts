@@ -66,7 +66,7 @@ export interface WorkflowPromotionServiceDeps {
 }
 
 export class WorkflowPromotionError extends Error {
-  constructor(readonly statusCode: 400 | 404 | 409 | 422, readonly code: string, message: string) { super(message); }
+  constructor(readonly statusCode: 400 | 404 | 409 | 422 | 500, readonly code: string, message: string) { super(message); }
 }
 
 export class WorkflowPromotionService {
@@ -258,7 +258,9 @@ export class WorkflowPromotionService {
           for (const [path, contents] of restores) {
             try { await files.restoreFile(path, contents); } catch { failed.push(path); }
           }
-          if (failed.length) throw new WorkflowPromotionError(409, 'PROMOTION_ROLLBACK_INCOMPLETE', `Promotion failed and these files could not be restored: ${failed.join(', ')}`);
+          // Not a 409: clients read a conflict as a stale preview and would
+          // refresh it, dropping the list of files left modified.
+          if (failed.length) throw new WorkflowPromotionError(500, 'PROMOTION_ROLLBACK_INCOMPLETE', `Promotion failed (${error instanceof Error ? error.message : String(error)}) and these files could not be restored: ${failed.join(', ')}`);
           throw error;
         }
       }, profileId);
@@ -298,12 +300,12 @@ export class WorkflowPromotionService {
   // otherwise. Resolving a repo draft against the local book would copy a
   // same-named local entry's address into the target repo.
   private async referencedEntries(input: { plan?: DeploymentPlan; run?: RunRecord; document?: WorkflowDocument }, request: Pick<WorkflowPromoteRequest, 'plan' | 'runId' | 'source' | 'workflow'>, profileId: string, targetEntries: AddressBookEntry[]): Promise<PreviewData['referencedEntries']> {
-    if (input.run?.bookResolutions) return referencesFromRun(input.run, targetEntries);
+    if (input.run) return runPromotion(input.run).references.map((item) => promotionBookPreview({ name: item.entry, perChain: { ...item.resolutions } }, item.resolutions, item.source, item.bookHash, targetEntries, item.promotedUses));
     const plan = input.plan ?? (input.document ? { steps: input.document.steps, chains: input.document.defaultChains ?? [] } as unknown as DeploymentPlan : undefined);
     if (!plan) return [];
     const needed = bookPointerChains(plan);
     if (!needed.size) return [];
-    const binding = request.workflow ?? input.run?.workflow;
+    const binding = request.workflow;
     const book = await this.deps.contextualBook(profileId, binding && !binding.local ? binding : undefined);
     return [...needed.entries()].map(([name, chainIds]) => {
       const entry = book.file.entries.find((candidate) => candidate.name === name);
@@ -399,7 +401,7 @@ export class WorkflowPromotionService {
     if (!request.runId) throw new WorkflowPromotionError(400, 'PROMOTION_INPUT_REQUIRED', 'Exactly one of plan or runId is required');
     const run = await this.deps.getRun(profileId, request.runId);
     if (!run) throw new WorkflowPromotionError(404, 'DEPLOYMENT_RUN_NOT_FOUND', `Deployment run not found: ${request.runId}`);
-    return { plan: hydrateRunBookPointers(run), run };
+    return { plan: runPromotion(run).plan, run };
   }
 
   private validateTarget(target: WorkflowPromotionTarget): void {
@@ -531,38 +533,6 @@ function promotionBookPreview(entry: AddressBookEntry, resolutions: Record<strin
   };
 }
 
-function referencesFromRun(run: RunRecord, targetEntries: AddressBookEntry[]): PreviewData['referencedEntries'] {
-  const grouped = new Map<string, { source: 'local' | 'repo'; bookHash: string; resolutions: Record<string, `0x${string}`>; promotedUses: NonNullable<PreviewData['referencedEntries'][number]['promotedUses']> }>();
-  for (const item of runPointerGroups(run)) {
-    const first = [...item.resolutions.values()][0]!;
-    const current = grouped.get(item.entry) ?? { source: first.source, bookHash: first.bookHash, resolutions: {}, promotedUses: [] };
-    const chains: NonNullable<PreviewData['referencedEntries'][number]['promotedUses']>[number]['chains'] = {};
-    for (const chainId of run.plan.chains.map(String)) {
-      const resolution = item.resolutions.get(chainId);
-      if (resolution) {
-        current.resolutions[chainId] = resolution.address;
-        chains[chainId] = { behavior: 'pointer', address: resolution.address };
-        continue;
-      }
-      const step = run.plan.steps.find((candidate) => candidate.id === item.stepId);
-      const literal = !step ? undefined
-        : item.argPath === TARGET_PATH ? (step.kind === 'call' ? literalTarget(step.targetPerChain?.[chainId] ?? step.target) : undefined)
-        : getArgumentPath(step.argsPerChain?.[chainId] ?? step.args ?? {}, item.argPath);
-      if (isAddress(literal)) chains[chainId] = { behavior: 'kept-literal', address: literal };
-    }
-    current.promotedUses.push({ stepId: item.stepId, argPath: item.argPath, chains });
-    grouped.set(item.entry, current);
-  }
-  return [...grouped.entries()].filter(([, item]) => Object.keys(item.resolutions).length > 0).map(([name, item]) => {
-    const addresses = Object.values(item.resolutions);
-    // Same rule as saving run addresses: only a value resolved on every plan
-    // chain may become a global entry.
-    const coversAllChains = run.plan.chains.every((chainId) => Object.prototype.hasOwnProperty.call(item.resolutions, String(chainId)));
-    const entry: AddressBookEntry = coversAllChains && addresses.every((address) => address.toLowerCase() === addresses[0]?.toLowerCase()) ? { name, address: addresses[0]! } : { name, perChain: { ...item.resolutions } };
-    return promotionBookPreview(entry, item.resolutions, item.source, item.bookHash, targetEntries, item.promotedUses);
-  });
-}
-
 function sameEntryAddresses(left: AddressBookEntry, right: AddressBookEntry): boolean {
   const address = (value: string | undefined) => value?.toLowerCase();
   if (address(left.address) !== address(right.address)) return false;
@@ -614,57 +584,153 @@ function rewriteBookPointers(document: WorkflowDocument, renames: Map<string, st
 
 // Book resolution records call targets under this provenance path.
 const TARGET_PATH = 'target';
+type Resolution = NonNullable<RunRecord['bookResolutions']>[string][number];
+type PromotedUse = NonNullable<PreviewData['referencedEntries'][number]['promotedUses']>[number];
+type CallStep = Extract<DeploymentPlan['steps'][number], { kind: 'call' }>;
+interface RunReference { entry: string; source: 'local' | 'repo'; bookHash: string; resolutions: Record<string, `0x${string}`>; promotedUses: PromotedUse[] }
+
+// Rebuilds the promoted plan from the plan the run was launched with
+// (run.bookPlan, which still holds the $book pointers and book targets) and
+// the literals the run executed (run.plan, which also carries edits made with
+// "Edit and retry"). A pointer is kept on a chain only when substituting its
+// recorded resolution gives exactly the value the run used there; otherwise
+// that chain keeps the run's literal. The author's global/per-chain layout is
+// kept and overrides are added only where a chain differs, so nothing is
+// inferred from the resolved values. Referenced entries are always copied per
+// chain with only the chains where a pointer survived, so a copy never
+// resolves on a chain the run did not use it on.
+function runPromotion(run: RunRecord): { plan: DeploymentPlan; references: RunReference[] } {
+  const plan = globalThis.structuredClone(run.plan);
+  if (!run.bookPlan || !run.bookResolutions) return { plan, references: [] };
+  const chains = plan.chains.map(String);
+  const live = new Map<string, Resolution>();
+  const liveKey = (chainId: string, resolution: Resolution) => `${chainId}\0${resolution.stepId}\0${resolution.argPath}\0${resolution.entry}`;
+  const resolutionsFor = (chainId: string, stepId: string) => (run.bookResolutions?.[chainId] ?? []).filter((resolution) => resolution.stepId === stepId);
+  for (const step of plan.steps) {
+    const submitted = run.bookPlan.steps.find((candidate) => candidate.id === step.id && candidate.kind === step.kind);
+    if (!submitted) continue;
+    if (step.kind === 'call') {
+      const source = submitted as CallStep;
+      const desired = new Map<string, CallStep['target']>();
+      for (const chainId of chains) {
+        const wanted = source.targetPerChain?.[chainId] ?? source.target;
+        const used = step.targetPerChain?.[chainId] ?? step.target;
+        const resolution = wanted.kind === 'book' ? resolutionsFor(chainId, step.id).find((candidate) => candidate.argPath === TARGET_PATH && candidate.entry === wanted.name) : undefined;
+        if (resolution && used.kind === 'address' && used.address.toLowerCase() === resolution.address.toLowerCase()) {
+          desired.set(chainId, wanted);
+          live.set(liveKey(chainId, resolution), resolution);
+        } else desired.set(chainId, used);
+      }
+      step.target = globalThis.structuredClone(source.target);
+      const perChain: Record<string, CallStep['target']> = globalThis.structuredClone(source.targetPerChain ?? {});
+      for (const chainId of chains) {
+        const want = desired.get(chainId)!;
+        if (!sameJson(perChain[chainId] ?? step.target, want)) perChain[chainId] = globalThis.structuredClone(want);
+      }
+      if (Object.keys(perChain).length) step.targetPerChain = perChain; else delete step.targetPerChain;
+    }
+    const keys = new Set([
+      ...Object.keys(submitted.args ?? {}), ...Object.values(submitted.argsPerChain ?? {}).flatMap((values) => Object.keys(values)),
+      ...Object.keys(step.args ?? {}), ...Object.values(step.argsPerChain ?? {}).flatMap((values) => Object.keys(values)),
+    ]);
+    const args: Record<string, unknown> = globalThis.structuredClone(submitted.args ?? {});
+    const argsPerChain: Record<string, Record<string, unknown>> = globalThis.structuredClone(submitted.argsPerChain ?? {});
+    for (const key of keys) for (const chainId of chains) {
+      const wanted = hasOwn(submitted.argsPerChain?.[chainId], key) ? submitted.argsPerChain![chainId]![key] : submitted.args?.[key];
+      const used = hasOwn(step.argsPerChain?.[chainId], key) ? step.argsPerChain![chainId]![key] : step.args?.[key];
+      let desired: unknown = used;
+      if (containsBookPointer(wanted)) {
+        const prefix = `args.${key}`;
+        const relevant = resolutionsFor(chainId, step.id).filter((resolution) => resolution.argPath === prefix || resolution.argPath.startsWith(`${prefix}.`) || resolution.argPath.startsWith(`${prefix}[`));
+        const root: Record<string, unknown> = { [key]: globalThis.structuredClone(wanted) };
+        for (const resolution of relevant) {
+          const at = getArgumentPath(root, resolution.argPath) as Partial<BookPointer> | undefined;
+          if (at && typeof at === 'object' && at.$book?.name === resolution.entry) setArgumentPath(root, resolution.argPath, resolution.address);
+        }
+        if (!containsBookPointer(root[key]) && sameJson(root[key], used)) {
+          desired = wanted;
+          for (const resolution of relevant) live.set(liveKey(chainId, resolution), resolution);
+        }
+      }
+      const current = hasOwn(argsPerChain[chainId], key) ? argsPerChain[chainId]![key] : args[key];
+      if (sameJson(current, desired)) continue;
+      if (desired === undefined) delete argsPerChain[chainId]?.[key];
+      else (argsPerChain[chainId] ??= {})[key] = globalThis.structuredClone(desired);
+    }
+    step.args = args as typeof step.args;
+    if (Object.keys(argsPerChain).length) step.argsPerChain = argsPerChain as typeof step.argsPerChain; else delete step.argsPerChain;
+  }
+
+  const liveEntries = new Set([...live.values()].map((resolution) => resolution.entry));
+  const dead = (value: unknown) => { let found = false; visitBookPointers(value, (pointer) => { if (!liveEntries.has(pointer.$book.name)) found = true; }); return found; };
+  for (const step of plan.steps) {
+    // A pointer to an entry no chain kept cannot stay: that entry is not
+    // copied. Every plan chain already has its literal as an override here,
+    // so only the unconsulted global value and overrides for chains outside
+    // the run are dropped.
+    if (step.kind === 'call') {
+      const isDead = (target: CallStep['target']) => target.kind === 'book' && !liveEntries.has(target.name);
+      for (const [chainId, target] of Object.entries(step.targetPerChain ?? {}))
+        if (!chains.includes(chainId) && isDead(target)) delete step.targetPerChain![chainId];
+      if (isDead(step.target) && step.targetPerChain?.[chains[0]!]) step.target = globalThis.structuredClone(step.targetPerChain[chains[0]!]!);
+      if (step.targetPerChain && !Object.keys(step.targetPerChain).length) delete step.targetPerChain;
+    }
+    for (const [key, value] of Object.entries(step.args ?? {})) if (dead(value)) delete step.args![key];
+    for (const [chainId, values] of Object.entries(step.argsPerChain ?? {})) {
+      if (chains.includes(chainId)) continue;
+      for (const [key, value] of Object.entries(values)) if (dead(value)) delete values[key];
+      if (!Object.keys(values).length) delete step.argsPerChain![chainId];
+    }
+    if (step.argsPerChain && !Object.keys(step.argsPerChain).length) delete step.argsPerChain;
+  }
+
+  const references = new Map<string, RunReference>();
+  const uses = new Map<string, PromotedUse>();
+  for (const [chainId, resolutions] of Object.entries(run.bookResolutions)) for (const resolution of resolutions) {
+    if (!liveEntries.has(resolution.entry)) continue;
+    const reference = references.get(resolution.entry) ?? { entry: resolution.entry, source: resolution.source, bookHash: resolution.bookHash, resolutions: {}, promotedUses: [] };
+    references.set(resolution.entry, reference);
+    const useKey = `${resolution.stepId}\0${resolution.argPath}\0${resolution.entry}`;
+    if (!uses.has(useKey)) {
+      const use: PromotedUse = { stepId: resolution.stepId, argPath: resolution.argPath, chains: {} };
+      uses.set(useKey, use);
+      reference.promotedUses.push(use);
+    }
+    if (live.has(liveKey(chainId, resolution))) reference.resolutions[chainId] = resolution.address;
+  }
+  for (const [useKey, use] of uses) {
+    const step = run.plan.steps.find((candidate) => candidate.id === use.stepId);
+    for (const chainId of chains) {
+      const resolution = live.get(`${chainId}\0${useKey}`);
+      if (resolution) { use.chains[chainId] = { behavior: 'pointer', address: resolution.address }; continue; }
+      const literal = !step ? undefined
+        : use.argPath === TARGET_PATH ? (step.kind === 'call' ? literalTarget(step.targetPerChain?.[chainId] ?? step.target) : undefined)
+        : getArgumentPath({ ...(step.args ?? {}), ...(step.argsPerChain?.[chainId] ?? {}) }, use.argPath);
+      if (isAddress(literal)) use.chains[chainId] = { behavior: 'kept-literal', address: literal };
+    }
+  }
+  return { plan, references: [...references.values()].filter((reference) => Object.keys(reference.resolutions).length > 0) };
+}
+
 function literalTarget(target: { kind: string; address?: string } | undefined): `0x${string}` | undefined {
   return target?.kind === 'address' && isAddress(target.address) ? target.address : undefined;
 }
-
-// Validation froze a book target into per-chain address targets. Restore the
-// book target: globally when every chain was pinned per chain (so the global
-// target was never consulted) and the entry covered more than one chain or
-// every chain, per chain otherwise. Chains the entry did not resolve on keep
-// their literal targets.
-function hydrateBookTarget(plan: DeploymentPlan, step: Extract<DeploymentPlan['steps'][number], { kind: 'call' }>, entry: string, chainIds: string[]): void {
-  const target = { kind: 'book' as const, name: entry };
-  const perChain = (step.targetPerChain ??= {});
-  const allPinned = plan.chains.every((chainId) => Object.prototype.hasOwnProperty.call(perChain, String(chainId)));
-  if (allPinned && (chainIds.length > 1 || chainIds.length === plan.chains.length)) {
-    step.target = target;
-    for (const chainId of chainIds) delete perChain[chainId];
-  } else {
-    for (const chainId of chainIds) perChain[chainId] = { ...target };
-  }
-  if (!Object.keys(perChain).length) delete step.targetPerChain;
+function hasOwn(record: Record<string, unknown> | undefined, key: string): boolean {
+  return Boolean(record && Object.prototype.hasOwnProperty.call(record, key));
 }
-
-function hydrateRunBookPointers(run: RunRecord): DeploymentPlan {
-  const plan = globalThis.structuredClone(run.plan);
-  for (const item of runPointerGroups(run)) {
-    const step = plan.steps.find((candidate) => candidate.id === item.stepId);
-    if (!step) continue;
-    if (item.argPath === TARGET_PATH) {
-      if (step.kind === 'call') hydrateBookTarget(plan, step, item.entry, [...item.resolutions.keys()]);
-      continue;
-    }
-    const pointer: BookPointer = { $book: { name: item.entry } };
-    const segments = argumentSegments(item.argPath);
-    const encoded = segments.includes('$encode');
-    const globalPointer = encoded || (segments.length === 1 && item.resolutions.size > 1);
-    if (globalPointer) {
-      setArgumentPath((step.args ??= {}), item.argPath, pointer);
-      for (const chainId of item.resolutions.keys()) {
-        const values = step.argsPerChain?.[chainId];
-        if (!values) continue;
-        if (encoded && segments[0] !== undefined) delete values[String(segments[0])];
-        else deleteArgumentPath(values, item.argPath);
-      }
-    } else {
-      for (const chainId of item.resolutions.keys()) {
-        const values = ((step.argsPerChain ??= {})[chainId] ??= {});
-        setArgumentPath(values, item.argPath, pointer);
-      }
-    }
-  }
-  return plan;
+function containsBookPointer(value: unknown): boolean {
+  let found = false;
+  visitBookPointers(value, () => { found = true; });
+  return found;
+}
+function sameJson(left: unknown, right: unknown): boolean {
+  return canonical(left) === canonical(right);
+}
+function canonical(value: unknown): string {
+  if (value === undefined) return 'undefined';
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value && typeof value === 'object') return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(',')}}`;
+  return JSON.stringify(value);
 }
 
 type ArgumentSegment = string | number;
@@ -693,19 +759,6 @@ function setArgumentPath(root: Record<string, unknown>, argPath: string, value: 
   if (segments.length) current[segments.at(-1)! as keyof typeof current] = value as never;
 }
 
-function deleteArgumentPath(root: Record<string, unknown>, argPath: string): void {
-  const segments = argumentSegments(argPath);
-  let current: Record<string, unknown> | unknown[] | undefined = root;
-  for (const segment of segments.slice(0, -1)) {
-    const child: unknown = current?.[segment as keyof typeof current];
-    current = child && typeof child === 'object' ? child as Record<string, unknown> | unknown[] : undefined;
-  }
-  if (!current || !segments.length) return;
-  const last = segments.at(-1)!;
-  if (Array.isArray(current) && typeof last === 'number') current.splice(last, 1);
-  else delete current[last as keyof typeof current];
-}
-
 function getArgumentPath(root: Record<string, unknown>, argPath: string): unknown {
   let current: unknown = root;
   for (const segment of argumentSegments(argPath)) {
@@ -715,13 +768,3 @@ function getArgumentPath(root: Record<string, unknown>, argPath: string): unknow
   return current;
 }
 function isAddress(value: unknown): value is `0x${string}` { return typeof value === 'string' && /^0x[0-9a-fA-F]{40}$/.test(value); }
-function runPointerGroups(run: RunRecord): Array<{ stepId: string; argPath: string; entry: string; resolutions: Map<string, NonNullable<RunRecord['bookResolutions']>[string][number]> }> {
-  const grouped = new Map<string, ReturnType<typeof runPointerGroups>[number]>();
-  for (const [chainId, resolutions] of Object.entries(run.bookResolutions ?? {})) for (const resolution of resolutions) {
-    const key = `${resolution.stepId}\0${resolution.argPath}\0${resolution.entry}`;
-    const current = grouped.get(key) ?? { stepId: resolution.stepId, argPath: resolution.argPath, entry: resolution.entry, resolutions: new Map() };
-    current.resolutions.set(chainId, resolution);
-    grouped.set(key, current);
-  }
-  return [...grouped.values()];
-}

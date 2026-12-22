@@ -12,6 +12,7 @@ import {
   makeWorkflowDocumentSchema,
 } from '@ignite/api';
 import type { DeployDraftState } from './types';
+import { draftIsActive } from './deployDraftSlice';
 
 export const DEPLOY_DRAFT_STORAGE_KEY = 'ignite.deployDraft.v2';
 const LEGACY_DEPLOY_DRAFT_STORAGE_KEY = 'ignite.deployDraft.v1';
@@ -171,7 +172,7 @@ function invariantsHold(draft: DeployDraftState): boolean {
   // No contracts means no session: restoring chains/signers/name without
   // contracts would let dormant configuration leak into the next deployment.
   // A workflow of calls only (an ownership handover) is a session without any.
-  if (draft.contracts.length === 0 && !(draft.workflowRef && draft.steps.length > 0)) return false;
+  if (!draftIsActive(draft)) return false;
   const contractIds = new Set(draft.contracts.map((contract) => contract.id));
   if (contractIds.size !== draft.contracts.length) return false;
   const deploySteps = draft.steps.filter((step) => step.kind === 'deploy');

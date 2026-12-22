@@ -17,6 +17,7 @@ import { runSnapshotReceived } from '../../store/features/deployments/deployment
 import { verificationsApi } from '../../store/api/verificationsApi';
 import { useEnsureChainMetadata } from '../../store/features/chains/useEnsureChainMetadata';
 import Tooltip from '../../components/Tooltip';
+import { draftIsActive } from '../../store/features/deployments/deployDraftSlice';
 
 function StatusPill({ status }: { status: string }) {
   const cls =
@@ -39,7 +40,7 @@ export default function DeploymentsPage() {
   const dispatch = useAppDispatch();
   const navigate = useNavigate();
   const summaries = useAppSelector((state) => state.deployments.summaries);
-  const draftActive = useAppSelector((s) => s.deployDraft.contracts.length > 0);
+  const draftActive = useAppSelector((s) => draftIsActive(s.deployDraft));
   const [unreadable, setUnreadable] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);

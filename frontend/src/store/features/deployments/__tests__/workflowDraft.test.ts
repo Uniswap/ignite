@@ -11,6 +11,11 @@ import {
   acceptWorkflowPinUpdate,
   setWorkflowRunHooks,
   acknowledgeArtifactDrift,
+  addContracts,
+  deployDraftInitialState,
+  draftBookBinding,
+  draftIsActive,
+  removeContract,
 } from '../deployDraftSlice';
 import {
   workflowDocumentFromDraft,
@@ -313,5 +318,36 @@ describe('workflow deploy drafts', () => {
         token: { expected: 'c'.repeat(64), actual: 'd'.repeat(64) },
       },
     });
+  });
+  // Pages checked `contracts.length > 0`, so a calls-only workflow draft (an
+  // ownership handover) was persisted but treated as no draft at all.
+  it('treats a calls-only workflow draft as an active draft', () => {
+    expect(draftIsActive(deployDraftInitialState)).toBe(false);
+    const callsOnly = {
+      ...deployDraftInitialState,
+      workflowRef: { repoPathOrUrl: '/workspace', name: 'handover', docHash: 'c'.repeat(64) },
+      steps: [{ id: 'transfer', kind: 'call' as const }],
+    } as unknown as typeof deployDraftInitialState;
+    expect(draftIsActive(callsOnly)).toBe(true);
+    expect(draftIsActive({ ...callsOnly, steps: [] })).toBe(false);
+    const withContract = deployDraftReducer(undefined, addContracts([{ id: 'a', repoPathOrUrl: '/r', frameworkId: 'foundry', artifactPath: 'A.json', contractName: 'A', sourcePath: 'A.sol' }]));
+    expect(draftIsActive(withContract)).toBe(true);
+    // Adding a contract to an active calls-only draft is an addition the
+    // sidebar badge should report, not the start of a new session.
+    const added = deployDraftReducer(callsOnly, addContracts([{ id: 'a', repoPathOrUrl: '/r', frameworkId: 'foundry', artifactPath: 'A.json', contractName: 'A', sourcePath: 'A.sol' }]));
+    expect(added.unseenIds).toEqual(['a']);
+    // Removing it again must not wipe the handover's call steps.
+    const removed = deployDraftReducer(added, removeContract('a'));
+    expect(removed.workflowRef).toEqual(callsOnly.workflowRef);
+    expect(removed.steps).toEqual(callsOnly.steps);
+    expect(draftIsActive(removed)).toBe(true);
+  });
+  // Prepare and storage-trace requests resolve $book server-side and need the
+  // same binding validation uses, or a repo workflow reads the local book.
+  it('derives the book binding sent with pointer-resolving requests', () => {
+    const ref = { repoPathOrUrl: '/workspace', name: 'handover', docHash: 'c'.repeat(64) };
+    expect(draftBookBinding(deployDraftInitialState)).toBeUndefined();
+    expect(draftBookBinding({ workflowRef: ref } as never)).toEqual({ repoPathOrUrl: '/workspace' });
+    expect(draftBookBinding({ workflowRef: { ...ref, local: true } } as never)).toEqual({ repoPathOrUrl: '/workspace', local: true });
   });
 });
