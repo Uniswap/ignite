@@ -276,6 +276,11 @@ export function callTargetPointerSteps(
   if (sourceIndex === -1) return [];
   const chainIds = draft.chains.length ? draft.chains : [1];
   return draft.steps.flatMap((target, targetIndex) => {
+    // A raw initcode call creates a contract too, so a call can target it.
+    if (target.kind === 'call' && target.create2) {
+      if (targetIndex >= sourceIndex) return [];
+      return [{ stepId: target.id, label: decodeUrlEncodingForDisplay(target.id) }];
+    }
     if (target.kind !== 'deploy') return [];
     const label =
       draft.contracts.find((contract) => contract.id === target.contractId)
