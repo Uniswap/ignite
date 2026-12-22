@@ -64,7 +64,7 @@ export interface WorkflowRequiredPlugin {
 export interface WorkflowOutputs { hooks: string[] }
 export interface WorkflowValueRef { $ref: { kind: 'step'; stepId: string } }
 export type WorkflowLibraryBinding = { kind: 'address'; address: string } | { kind: 'step'; stepId: string };
-export type WorkflowCallTarget = { kind: 'address'; address: string } | { kind: 'step'; stepId: string };
+export type WorkflowCallTarget = { kind: 'address'; address: string } | { kind: 'step'; stepId: string } | { kind: 'book'; name: string };
 export type WorkflowDeployStrategy =
   | { kind: 'create' }
   | { kind: 'create2'; salt: string; saltPerChain?: Record<string, string>; acknowledgeDeployed?: Record<string, { predictedAddress: string; initcodeHash: string }> }
@@ -250,7 +250,7 @@ const Hex32Schema = z.string().regex(HEX32);
 const ValueRefSchema = z.object({ $ref: z.object({ kind: z.literal('step'), stepId: z.string().min(1) }).strict() }).strict() satisfies z.ZodType<WorkflowValueRef>;
 const GasOverridesSchema = z.object({ gasLimit: DecimalSchema.optional(), maxFeePerGas: DecimalSchema.optional(), maxPriorityFeePerGas: DecimalSchema.optional() }).strict() satisfies z.ZodType<WorkflowGasOverrides>;
 const LibraryBindingSchema = z.discriminatedUnion('kind', [z.object({ kind: z.literal('address'), address: AddressSchema }).strict(), z.object({ kind: z.literal('step'), stepId: z.string().min(1) }).strict()]) satisfies z.ZodType<WorkflowLibraryBinding>;
-const CallTargetSchema = z.discriminatedUnion('kind', [z.object({ kind: z.literal('address'), address: AddressSchema }).strict(), z.object({ kind: z.literal('step'), stepId: z.string().min(1) }).strict()]) satisfies z.ZodType<WorkflowCallTarget>;
+const CallTargetSchema = z.discriminatedUnion('kind', [z.object({ kind: z.literal('address'), address: AddressSchema }).strict(), z.object({ kind: z.literal('step'), stepId: z.string().min(1) }).strict(), z.object({ kind: z.literal('book'), name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/) }).strict()]) satisfies z.ZodType<WorkflowCallTarget>;
 const AcknowledgementsSchema = z.record(ChainKeySchema, z.object({ predictedAddress: AddressSchema, initcodeHash: Hex32Schema }).strict());
 const WorkflowDeployStrategySchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('create') }).strict(),
