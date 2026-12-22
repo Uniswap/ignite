@@ -49,7 +49,7 @@ export function predictPlanAddresses(plan: DeploymentPlan, frozen: FrozenInputs,
   const predicted: Predictions = {};
   const dynamic = dynamicDeterministicStepIds(plan, chainId);
   const remaining = plan.steps.filter((step): step is DeployStep | CallStep => step.kind === 'call'
-    ? step.create2 !== undefined
+    ? step.create2 !== undefined && step.create2.mode !== 'create'
     : !dynamic.has(step.id) && (step.strategy?.kind === 'create2' || step.strategy?.kind === 'create3' || step.strategy?.kind === 'plugin'));
   const unresolved = (id: string) => predicted[id]?.predictedAddress ?? (() => { throw new Error('unresolved'); })();
   while (remaining.length) {
@@ -72,7 +72,7 @@ export function predictPlanAddresses(plan: DeploymentPlan, frozen: FrozenInputs,
       // A create2 call's address depends on its resolved args (feeToSetter,
       // a $ref, a $book entry), so it is predicted like a create2 deploy.
       const args = create2CallValues(plan, next, chainId, frozen, (id) => predicted[id]!.predictedAddress);
-      predicted[next.id] = { salt: next.create2!.salt, initcodeHash: initcodeHashOf(create2CallInitcode(next, args)), predictedAddress: create2CallAddress(next, args, CREATE2_PROXY_ADDRESS) };
+      predicted[next.id] = { salt: next.create2!.salt!, initcodeHash: initcodeHashOf(create2CallInitcode(next, args)), predictedAddress: create2CallAddress(next, args, CREATE2_PROXY_ADDRESS) };
       remaining.splice(remaining.indexOf(next), 1);
       continue;
     }
@@ -184,7 +184,7 @@ export function computeCreateAddresses(plan: DeploymentPlan, _frozen: FrozenInpu
     const key = from.toLowerCase() as Hex; const nonce = next.get(key) ?? 0;
     // Every scheduled tx advances the signer's nonce — calls and create2
     // proxy txs included; only plain creates yield a nonce-derived address.
-    if (step.kind === 'deploy' && (!step.strategy?.kind || step.strategy.kind === 'create')) {
+    if ((step.kind === 'deploy' && (!step.strategy?.kind || step.strategy.kind === 'create')) || (step.kind === 'call' && step.create2?.mode === 'create')) {
       addresses.set(step.id, getContractAddress({ from, nonce: BigInt(nonce) }));
     }
     next.set(key, nonce + 1);
@@ -202,6 +202,7 @@ export function buildSchedule(plan: DeploymentPlan, frozen: FrozenInputs, chainI
       const fn = callAbiItem(step, chainId, callTargetAbi(plan, step, chainId, frozen));
       const values = resolveStepValues(step, chainId, addresses, fn?.inputs ?? [], { frozen, contracts: plan.contracts });
       const data = callStepData(step, fn, values.args);
+      if (step.create2?.mode === 'create') return { stepId: step.id, kind: 'tx', from, to: null, data, value: effectiveValue(step, chainId), address: creates.get(step.id) };
       return { stepId: step.id, kind: 'tx', from, to: values.target!, data, value: effectiveValue(step, chainId), ...(step.create2 && predictions[step.id] ? { predictedAddress: predictions[step.id]!.predictedAddress } : {}) };
     }
     const strategy = step.strategy ?? { kind: 'create' as const };

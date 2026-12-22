@@ -1130,7 +1130,8 @@ export class DeployEngine {
     if (step.kind === 'call') {
       const fn = callAbiItem(step, chainId, callTargetAbi(run.plan, step, chainId, run.inputs));
       const values = resolveStepValues(step, chainId, resolveRef, fn?.inputs ?? [], { frozen: run.inputs, contracts: run.plan.contracts });
-      to = values.target!;
+      // create mode is a plain contract creation: no `to`.
+      to = step.create2?.mode === 'create' ? null : values.target!;
       pointers = values.pointers;
       data = callStepData(step, fn, values.args);
     } else {
@@ -1382,7 +1383,8 @@ export class DeployEngine {
     // it rather than trusting one read (see waitForDeterministicCode).
     // A create2 call creates through the proxy too, so it confirms the same
     // way: code must appear at the predicted address before it is recorded.
-    const create2Call = planStep?.kind === 'call' && planStep.create2 !== undefined;
+    const create2Call = planStep?.kind === 'call' && planStep.create2 !== undefined && planStep.create2.mode !== 'create';
+    const plainCreateCall = planStep?.kind === 'call' && planStep.create2?.mode === 'create';
     const deterministic = create2Call || (planStep?.kind === 'deploy' && planStep.strategy?.kind !== undefined && planStep.strategy.kind !== 'create');
     const deterministicCodePresent = !deterministic || !laneStep.predictedAddress
       ? true
@@ -1447,7 +1449,7 @@ export class DeployEngine {
             attemptId: attempt.id,
           };
         } else if (
-          planStep?.kind === 'deploy' &&
+          (planStep?.kind === 'deploy' || plainCreateCall) &&
           !deterministic &&
           !receipt.contractAddress
         ) {
@@ -1474,7 +1476,7 @@ export class DeployEngine {
           };
         } else {
           step.status = 'confirmed';
-          if (planStep?.kind === 'deploy' || create2Call)
+          if (planStep?.kind === 'deploy' || create2Call || plainCreateCall)
             step.address = deterministic
               ? lane.steps[lane.currentStepIndex].predictedAddress
               : receipt.contractAddress ?? undefined;
