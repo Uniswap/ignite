@@ -40,11 +40,13 @@ export function addressBookCandidatesFromRun(
     const name = uniqueName(base, used);
     used.add(name);
     // A global entry resolves on every chain, including chains this run never
-    // reached. Only collapse when every plan chain confirmed the same address;
-    // a single-chain or partial run of a nonce-based deploy stays per chain.
-    const coversAllChains = run.plan.chains.every((chainId) =>
-      Object.prototype.hasOwnProperty.call(resolutions, String(chainId))
-    );
+    // reached. Only collapse when a plan with more than one chain confirmed the
+    // same address on all of them; a single-chain or partial run stays per chain.
+    const coversAllChains =
+      run.plan.chains.length > 1 &&
+      run.plan.chains.every((chainId) =>
+        Object.prototype.hasOwnProperty.call(resolutions, String(chainId))
+      );
     const entry: AddressBookEntry =
       coversAllChains &&
       addresses.every(
