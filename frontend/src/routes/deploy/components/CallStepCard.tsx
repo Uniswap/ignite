@@ -32,12 +32,36 @@ import {
 import { stepSignerAddressOptions } from '../signerDisplay';
 import { explorerLookupOptions } from '../../../components/ExplorerLookup';
 
-function targetValue(target: CallTarget | undefined | null): string {
+export function targetValue(target: CallTarget | undefined | null): string {
   return target?.kind === 'step'
     ? `step:${target.stepId}`
     : target?.kind === 'address'
       ? 'address'
-      : '';
+      : target?.kind === 'book'
+        ? `book:${target.name}`
+        : '';
+}
+
+// A book target (from a loaded workflow) gets its own option so the picker
+// shows it and selecting it keeps it.
+export function targetOptions(
+  target: CallTarget | undefined | null,
+  targets: Array<{ stepId: string; label: string }>,
+  allowGlobal?: boolean
+): Array<{ value: string; label: string }> {
+  return [
+    ...(allowGlobal ? [{ value: 'global', label: 'Use global target' }] : []),
+    ...targets.map((item) => ({ value: `step:${item.stepId}`, label: item.label })),
+    ...(target?.kind === 'book' ? [{ value: `book:${target.name}`, label: `book: ${target.name}` }] : []),
+    { value: 'address', label: 'Other address…' },
+  ];
+}
+
+export function targetFromValue(value: string): CallTarget | undefined {
+  if (value === 'global') return undefined;
+  if (value === 'address') return { kind: 'address', address: '0x' as `0x${string}` };
+  if (value.startsWith('book:')) return { kind: 'book', name: value.slice(5) };
+  return { kind: 'step', stepId: value.slice(5) };
 }
 
 function TargetPicker({
@@ -58,17 +82,8 @@ function TargetPicker({
         value={value || undefined}
         requireSelection={!allowGlobal}
         placeholder={allowGlobal ? 'Use global target' : 'Choose target'}
-        options={[
-          ...(allowGlobal ? [{ value: 'global', label: 'Use global target' }] : []),
-          ...targets.map((item) => ({ value: `step:${item.stepId}`, label: item.label })),
-          { value: 'address', label: 'Other address…' },
-        ]}
-        onValueChange={(next) => {
-          if (next === 'global') onChange(undefined);
-          else if (next === 'address')
-            onChange({ kind: 'address', address: '0x' as `0x${string}` });
-          else onChange({ kind: 'step', stepId: next.slice(5) });
-        }}
+        options={targetOptions(target, targets, allowGlobal)}
+        onValueChange={(next) => onChange(targetFromValue(next))}
       />
       {target?.kind === 'address' && (
         <input

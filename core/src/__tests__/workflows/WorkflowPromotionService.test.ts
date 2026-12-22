@@ -347,6 +347,54 @@ describe('WorkflowPromotionService', () => {
     expect((JSON.parse(raw) as WorkflowDocument).steps[0]).toMatchObject({ argsPerChain: { '1': { owners: [{ $book: { name: 'owner' } }] }, '10': { owners: [{ $book: { name: 'owner' } }] } } });
   });
 
+  it('restores a frozen book call target to a book target when promoting a run', async () => {
+    const owner = '0x1111111111111111111111111111111111111111' as const; const run = promotedRun(); run.plan.chains = [1, 10];
+    run.plan.steps = [{ id: 'call-book', kind: 'call', target: { kind: 'address', address: owner }, targetPerChain: { '1': { kind: 'address', address: owner }, '10': { kind: 'address', address: owner } }, signature: 'pause()' }];
+    run.bookResolutions = { '1': [{ stepId: 'call-book', argPath: 'target', entry: 'safe', address: owner, source: 'local', bookHash: HASH }], '10': [{ stepId: 'call-book', argPath: 'target', entry: 'safe', address: owner, source: 'local', bookHash: HASH }] };
+    const service = makeService({ getRun: async () => run }); const target = { repoPathOrUrl: '/target', name: 'book-target-run' };
+    const preview = await service.promote({ mode: 'preview', target, runId: run.id }, 'p1');
+    expect(preview.referencedEntries).toEqual([expect.objectContaining({ name: 'safe', entry: { name: 'safe', address: owner }, promotedUses: [{ stepId: 'call-book', argPath: 'target', chains: { '1': { behavior: 'pointer', address: owner }, '10': { behavior: 'pointer', address: owner } } }] })]);
+    await service.promote({ mode: 'apply', previewId: preview.previewId, target, runId: run.id, hooks: [] }, 'p1');
+    const step = (JSON.parse(files.get('ignite/workflows/book-target-run.json')!) as WorkflowDocument).steps[0]!;
+    expect(step).toMatchObject({ kind: 'call', target: { kind: 'book', name: 'safe' } });
+    expect(step).not.toHaveProperty('targetPerChain');
+    expect(step).not.toHaveProperty('args.target');
+    expect(JSON.parse(files.get('ignite/addressbook.json')!)).toMatchObject({ entries: [{ name: 'safe', address: owner }] });
+  });
+
+  it('keeps a masked chain literal when a run froze a per-chain book target', async () => {
+    const owner = '0x1111111111111111111111111111111111111111' as const; const other = '0x3333333333333333333333333333333333333333' as const;
+    const run = promotedRun(); run.plan.chains = [1, 10];
+    run.plan.steps = [{ id: 'call-book', kind: 'call', target: { kind: 'address', address: other }, targetPerChain: { '10': { kind: 'address', address: owner } }, signature: 'pause()' }];
+    run.bookResolutions = { '10': [{ stepId: 'call-book', argPath: 'target', entry: 'safe', address: owner, source: 'local', bookHash: HASH }] };
+    const service = makeService({ getRun: async () => run }); const target = { repoPathOrUrl: '/target', name: 'book-target-chain' };
+    const preview = await service.promote({ mode: 'preview', target, runId: run.id }, 'p1');
+    expect(preview.referencedEntries[0]?.promotedUses).toEqual([{ stepId: 'call-book', argPath: 'target', chains: { '1': { behavior: 'kept-literal', address: other }, '10': { behavior: 'pointer', address: owner } } }]);
+    await service.promote({ mode: 'apply', previewId: preview.previewId, target, runId: run.id, hooks: [] }, 'p1');
+    const step = (JSON.parse(files.get('ignite/workflows/book-target-chain.json')!) as WorkflowDocument).steps[0]!;
+    expect(step).toMatchObject({ target: { kind: 'address', address: other }, targetPerChain: { '10': { kind: 'book', name: 'safe' } } });
+  });
+
+  it('copies the entry behind a draft book call target and applies a rename to the target name', async () => {
+    const localAddress = '0x1111111111111111111111111111111111111111' as const; const repoAddress = '0x2222222222222222222222222222222222222222' as const;
+    files.set('ignite/addressbook.json', `${JSON.stringify({ schemaVersion: 1, entries: [{ name: 'safe', address: repoAddress }] }, null, 2)}\n`);
+    const pointerPlan = oneSourcePlan(); pointerPlan.chains = [1, 10];
+    pointerPlan.steps = [{ id: 'call-book', kind: 'call', target: { kind: 'book', name: 'safe' }, targetPerChain: { '10': { kind: 'book', name: 'safe' } }, signature: 'pause()' }];
+    const service = makeService({ contextualBook: async () => ({ source: 'local', sourceKey: 'local', bookHash: HASH, file: { schemaVersion: 1, entries: [{ name: 'safe', address: localAddress }] } }) });
+    const target = { repoPathOrUrl: '/target', name: 'book-target-draft' };
+    const preview = await service.promote({ mode: 'preview', target, plan: pointerPlan }, 'p1');
+    expect(preview.referencedEntries).toEqual([expect.objectContaining({ name: 'safe', resolutions: { '1': localAddress, '10': localAddress }, conflict: true })]);
+    await service.promote({ mode: 'apply', previewId: preview.previewId, target, plan: pointerPlan, hooks: [], bookChoices: { safe: { action: 'copy-under-new-name', name: 'safe-2' } } }, 'p1');
+    expect(JSON.parse(files.get('ignite/addressbook.json')!).entries).toContainEqual({ name: 'safe-2', address: localAddress });
+    expect((JSON.parse(files.get('ignite/workflows/book-target-draft.json')!) as WorkflowDocument).steps[0]).toMatchObject({ target: { kind: 'book', name: 'safe-2' }, targetPerChain: { '10': { kind: 'book', name: 'safe-2' } } });
+  });
+
+  it('rejects a draft whose book call target names a missing entry', async () => {
+    const pointerPlan = oneSourcePlan(); pointerPlan.steps = [{ id: 'call-book', kind: 'call', target: { kind: 'book', name: 'gone' }, signature: 'pause()' }];
+    const service = makeService({ contextualBook: async () => ({ source: 'local', sourceKey: 'local', bookHash: HASH, file: { schemaVersion: 1, entries: [] } }) });
+    await expect(service.promote({ mode: 'preview', target: { repoPathOrUrl: '/target', name: 'gone' }, plan: pointerPlan }, 'p1')).rejects.toMatchObject({ code: 'PROMOTION_BOOK_ENTRY_MISSING' });
+  });
+
   it('restores the target book if a later workflow write fails', async () => {
     const priorBook = `${JSON.stringify({ schemaVersion: 1, entries: [{ name: 'existing', address: '0x2222222222222222222222222222222222222222' }] }, null, 2)}\n`; files.set('ignite/addressbook.json', priorBook);
     const pointerPlan = oneSourcePlan(); pointerPlan.steps[0] = { id: 'deploy', kind: 'deploy', contractId: 'one', args: { owner: { $book: { name: 'owner' } } } };
