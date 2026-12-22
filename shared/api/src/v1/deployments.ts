@@ -351,8 +351,9 @@ export const DeploymentPlanSchema = createRequestSchema<DeploymentPlan>(
     chains: z.array(z.number().int().positive()),
     signers: SignerCascadeSchema,
   }).superRefine((plan, ctx) => {
-    // A plan of calls to existing addresses or address book entries (an
-    // ownership handover) needs no contract; anything that deploys does.
+    // A plan of calls to existing addresses or address book entries needs no
+    // contract: an ownership handover, or create2 calls that carry their own
+    // initcode. A deploy step, or a call targeting one, needs a contract.
     const callsOnly = plan.steps.length > 0 && plan.steps.every((step) => step.kind === 'call' && step.target.kind !== 'step' && Object.values(step.targetPerChain ?? {}).every((target) => target.kind !== 'step'));
     if (plan.contracts.length === 0 && !callsOnly) ctx.addIssue({ code: 'custom', message: 'at least one contract is required', path: ['contracts'] });
     if (plan.steps.length === 0) ctx.addIssue({ code: 'custom', message: 'at least one step is required', path: ['steps'] });

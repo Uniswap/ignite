@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { V1_BASE_PATH } from './constants.js';
 import { createApiResponseSchema } from '../utils/schema.js';
 import { JobStartedResponseSchema } from './jobs.js';
-import { BookPointerSchema, Create2CallDataSchema, DeploymentPlanSchema, RawCallDataSchema, create2CallIssues, rawCallDataIssues, type DeploymentPlan, type Hex } from './deployments.js';
+import { BookPointerSchema, Create2CallDataSchema, DeploymentPlanSchema, RawCallDataSchema, create2CallIssues, rawCallDataIssues, type Create2CallData, type DeploymentPlan, type Hex } from './deployments.js';
 import { AddressBookEntrySchema, type AddressBookEntry } from './addressBook.js';
 import { PluginVersionInfoSchema, type PluginVersionInfoData } from './plugins/versions.js';
 
@@ -72,7 +72,7 @@ export type WorkflowDeployStrategy =
   | { kind: 'plugin'; pluginId: string; params?: Record<string, unknown>; salt?: string; saltPerChain?: Record<string, string>; prepared?: Record<string, { initcodeHash: string; predictedAddress: string }>; acknowledgeDeployed?: Record<string, { predictedAddress: string; initcodeHash: string }> };
 export type WorkflowStep =
   | { id: string; kind: 'deploy'; contractId: string; args?: Record<string, unknown>; argsPerChain?: Record<string, Record<string, unknown>>; value?: string; valuePerChain?: Record<string, string>; gasOverrides?: WorkflowGasOverrides; gasOverridesPerChain?: Record<string, Partial<WorkflowGasOverrides>>; strategy?: WorkflowDeployStrategy; libraries?: Record<string, WorkflowLibraryBinding>; librariesPerChain?: Record<string, Record<string, WorkflowLibraryBinding>>; wraps?: { stepId: string; contractTypePluginId: string }; acknowledgeUninitialized?: true; acknowledgeUnverifiedBytecode?: true }
-  | { id: string; kind: 'call'; target: WorkflowCallTarget; targetPerChain?: Record<string, WorkflowCallTarget>; signature?: string; payable?: boolean; args?: Record<string, unknown>; argsPerChain?: Record<string, Record<string, unknown>>; data?: string; value?: string; valuePerChain?: Record<string, string>; gasOverrides?: WorkflowGasOverrides; gasOverridesPerChain?: Record<string, Partial<WorkflowGasOverrides>> };
+  | { id: string; kind: 'call'; target: WorkflowCallTarget; targetPerChain?: Record<string, WorkflowCallTarget>; signature?: string; payable?: boolean; args?: Record<string, unknown>; argsPerChain?: Record<string, Record<string, unknown>>; data?: string; create2?: Create2CallData; value?: string; valuePerChain?: Record<string, string>; gasOverrides?: WorkflowGasOverrides; gasOverridesPerChain?: Record<string, Partial<WorkflowGasOverrides>> };
 export interface WorkflowGasOverrides { gasLimit?: string; maxFeePerGas?: string; maxPriorityFeePerGas?: string }
 
 export interface WorkflowDocument {
