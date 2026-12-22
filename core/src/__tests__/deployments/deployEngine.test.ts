@@ -391,6 +391,37 @@ describe('DeployEngine', () => {
       await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'created-code-missing', 'create2 call paused');
       expect((await harness.engine.get('p1', run.id))!.lanes['1'].steps[0].address).toBeUndefined();
     });
+
+    // create mode is a plain contract creation: no `to`, address from the receipt.
+    const createPlan = () => makePlan({ chains: [1], steps: [
+      { id: 'v2', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, create2: { mode: 'create', initcode: '0x6000', inputs: [{ name: 'feeToSetter', type: 'address' }] }, args: { feeToSetter: ADDRESS } },
+    ] });
+
+    it('create mode sends initcode and args with no to and records the receipt address', async () => {
+      const harness = makeEngine({ getCode: async () => '0x' });
+      const run = await launchDefault(harness, createPlan());
+      await eventually(async () => (await harness.engine.get('p1', run.id))?.status === 'completed', 'create call completed');
+      expect(harness.executed[0]).toMatchObject({ to: null, data: fullInitcode });
+      const lane = (await harness.engine.get('p1', run.id))!.lanes['1'];
+      expect(lane.steps[0]).toMatchObject({ status: 'confirmed', address: RECEIPT.contractAddress });
+      expect(lane.steps[0].attempts.at(-1)?.expected?.to).toBeNull();
+    });
+
+    it('create mode pauses for review when the receipt has no created address', async () => {
+      const harness = makeEngine({
+        getCode: async () => '0x',
+        executeTx: async (args) => {
+          harness.executed.push({ chainId: args.chainId, data: args.data, to: args.to, overrides: args.overrides as Record<string, unknown> });
+          await args.onPhase?.('broadcasting', { tx: { nonce: 1 }, rawTx: RAW_TX, txHash: TX_HASH });
+          return { txHash: TX_HASH, ...RECEIPT, contractAddress: null };
+        },
+      });
+      const run = await launchDefault(harness, createPlan());
+      await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'needs-review', 'create call paused');
+      const step = (await harness.engine.get('p1', run.id))!.lanes['1'].steps[0];
+      expect(step).toMatchObject({ status: 'failed' });
+      expect(step.address).toBeUndefined();
+    });
   });
 
   it('rejects argument edits on a raw-data call step', async () => {

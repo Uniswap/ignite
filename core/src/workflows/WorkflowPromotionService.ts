@@ -477,8 +477,13 @@ function remapEncodeContractIds(value: unknown, sourceIds: Map<string, string>):
 function bookPointerChains(plan: DeploymentPlan): Map<string, Set<number>> {
   const result = new Map<string, Set<number>>();
   visitBookPointers(plan.steps, (pointer) => { if (!result.has(pointer.$book.name)) result.set(pointer.$book.name, new Set()); });
+  visitBookTargets(plan.steps, (target) => { if (!result.has(target.name)) result.set(target.name, new Set()); });
   for (const chainId of plan.chains) {
     for (const step of plan.steps) {
+      if (step.kind === 'call') {
+        const target = step.targetPerChain?.[String(chainId)] ?? step.target;
+        if (target.kind === 'book') result.get(target.name)!.add(chainId);
+      }
       const values = { ...(step.args ?? {}), ...(step.argsPerChain?.[String(chainId)] ?? {}) };
       visitBookPointers(values, (pointer) => {
         const chains = result.get(pointer.$book.name) ?? new Set<number>();
@@ -488,6 +493,17 @@ function bookPointerChains(plan: DeploymentPlan): Map<string, Set<number>> {
     }
   }
   return result;
+}
+
+// Call targets carry book names outside args, so pointer walks miss them.
+function visitBookTargets(steps: ReadonlyArray<{ kind: string; target?: unknown; targetPerChain?: Record<string, unknown> }>, visit: (target: { kind: 'book'; name: string }) => void): void {
+  for (const step of steps) {
+    if (step.kind !== 'call') continue;
+    for (const target of [step.target, ...Object.values(step.targetPerChain ?? {})]) {
+      const candidate = target as { kind?: unknown; name?: unknown } | undefined;
+      if (candidate?.kind === 'book' && typeof candidate.name === 'string') visit(candidate as { kind: 'book'; name: string });
+    }
+  }
 }
 
 function visitBookPointers(value: unknown, visit: (pointer: BookPointer) => void): void {
@@ -529,7 +545,9 @@ function referencesFromRun(run: RunRecord, targetEntries: AddressBookEntry[]): P
         continue;
       }
       const step = run.plan.steps.find((candidate) => candidate.id === item.stepId);
-      const literal = step ? getArgumentPath(step.argsPerChain?.[chainId] ?? step.args ?? {}, item.argPath) : undefined;
+      const literal = !step ? undefined
+        : item.argPath === TARGET_PATH ? (step.kind === 'call' ? literalTarget(step.targetPerChain?.[chainId] ?? step.target) : undefined)
+        : getArgumentPath(step.argsPerChain?.[chainId] ?? step.args ?? {}, item.argPath);
       if (isAddress(literal)) chains[chainId] = { behavior: 'kept-literal', address: literal };
     }
     current.promotedUses.push({ stepId: item.stepId, argPath: item.argPath, chains });
@@ -583,11 +601,39 @@ function mergePromotionEntries(current: AddressBookEntry[], copies: AddressBookE
   return next;
 }
 
-function rewriteBookPointers(value: unknown, renames: Map<string, string>): void {
-  visitBookPointers(value, (pointer) => {
+function rewriteBookPointers(document: WorkflowDocument, renames: Map<string, string>): void {
+  visitBookPointers(document, (pointer) => {
     const renamed = renames.get(pointer.$book.name);
     if (renamed) pointer.$book.name = renamed;
   });
+  visitBookTargets(document.steps, (target) => {
+    const renamed = renames.get(target.name);
+    if (renamed) target.name = renamed;
+  });
+}
+
+// Book resolution records call targets under this provenance path.
+const TARGET_PATH = 'target';
+function literalTarget(target: { kind: string; address?: string } | undefined): `0x${string}` | undefined {
+  return target?.kind === 'address' && isAddress(target.address) ? target.address : undefined;
+}
+
+// Validation froze a book target into per-chain address targets. Restore the
+// book target: globally when every chain was pinned per chain (so the global
+// target was never consulted) and the entry covered more than one chain or
+// every chain, per chain otherwise. Chains the entry did not resolve on keep
+// their literal targets.
+function hydrateBookTarget(plan: DeploymentPlan, step: Extract<DeploymentPlan['steps'][number], { kind: 'call' }>, entry: string, chainIds: string[]): void {
+  const target = { kind: 'book' as const, name: entry };
+  const perChain = (step.targetPerChain ??= {});
+  const allPinned = plan.chains.every((chainId) => Object.prototype.hasOwnProperty.call(perChain, String(chainId)));
+  if (allPinned && (chainIds.length > 1 || chainIds.length === plan.chains.length)) {
+    step.target = target;
+    for (const chainId of chainIds) delete perChain[chainId];
+  } else {
+    for (const chainId of chainIds) perChain[chainId] = { ...target };
+  }
+  if (!Object.keys(perChain).length) delete step.targetPerChain;
 }
 
 function hydrateRunBookPointers(run: RunRecord): DeploymentPlan {
@@ -595,6 +641,10 @@ function hydrateRunBookPointers(run: RunRecord): DeploymentPlan {
   for (const item of runPointerGroups(run)) {
     const step = plan.steps.find((candidate) => candidate.id === item.stepId);
     if (!step) continue;
+    if (item.argPath === TARGET_PATH) {
+      if (step.kind === 'call') hydrateBookTarget(plan, step, item.entry, [...item.resolutions.keys()]);
+      continue;
+    }
     const pointer: BookPointer = { $book: { name: item.entry } };
     const segments = argumentSegments(item.argPath);
     const encoded = segments.includes('$encode');

@@ -223,6 +223,16 @@ describe('D5 record compatibility and D6 workflow widening', () => {
       expect(parse({ ...base, target: { kind: 'step', stepId: 'x' } }).success).toBe(false);
     });
 
+    it('accepts Solidity ABI input types and rejects typos at the input path', () => {
+      for (const type of ['address', 'bool', 'string', 'bytes', 'bytes32', 'uint', 'uint256', 'int8', 'address[]', 'uint256[2][]'])
+        expect(parse({ ...base, create2: { ...base.create2, inputs: [{ name: 'feeToSetter', type }] } }).success, type).toBe(true);
+      for (const type of ['adress', 'uint7', 'uint264', 'bytes0', 'bytes33', 'tuple', '(address)', 'address[0]', 'Address']) {
+        const result = parse({ ...base, create2: { ...base.create2, inputs: [{ name: 'feeToSetter', type }] } });
+        expect(result.success, type).toBe(false);
+        expect(result.error?.issues).toContainEqual(expect.objectContaining({ path: ['steps', 0, 'create2', 'inputs', 0, 'type'], message: `${type} is not a Solidity ABI type` }));
+      }
+    });
+
     it('rejects args that are not create2 inputs', () => {
       expect(parse({ ...base, args: { owner: '0x1111111111111111111111111111111111111111' } }).success).toBe(false);
     });
