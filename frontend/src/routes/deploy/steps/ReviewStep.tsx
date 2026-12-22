@@ -376,8 +376,10 @@ export default function ReviewStep({ plan }: ReviewStepProps) {
                   <span className="mono-data break-all">
                     {step.target.kind === 'address'
                       ? step.target.address
-                      : (stepLabels[step.target.stepId] ??
-                        decodeUrlEncodingForDisplay(step.target.stepId))}
+                      : step.target.kind === 'book'
+                        ? `book: ${decodeUrlEncodingForDisplay(step.target.name)}`
+                        : (stepLabels[step.target.stepId] ??
+                          decodeUrlEncodingForDisplay(step.target.stepId))}
                   </span>
                   {step.targetPerChain && (
                     <span className="chip">per-chain target</span>
