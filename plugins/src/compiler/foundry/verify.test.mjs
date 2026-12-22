@@ -118,6 +118,55 @@ test('reports optimizer components that differ from the artifact', () => {
   ]);
 });
 
+// forge 1.8.3 builds of foundry.toml optimizer = true, optimizer_runs = 200
+// plus the optimizer_details named below, as recorded in the artifact metadata
+// and printed by verify-contract --show-standard-json-input.
+const solc0816 = '0.5.16+commit.9c3226ce';
+const presetDetails = { peephole: true, inliner: true, jumpdestRemover: true, orderLiterals: true, deduplicate: true, cse: true, constantOptimizer: true, yul: true, simpleCounterForLoopUncheckedIncrement: true };
+const stepsU = { optimizer: { runs: 200, details: { ...presetDetails, yulDetails: { stackAllocation: true, optimizerSteps: 'u:fDnTOcmuO' } } } };
+
+test('accepts an optimizerSteps sequence the metadata records with the default cleanup steps', () => {
+  // { yulDetails = { optimizerSteps = "u" } } on solc 0.8.26.
+  assert.deepEqual(standardJsonSettingsMismatches(artifact(stepsU), { settings: { optimizer: { enabled: true, runs: 200, details: { yulDetails: { optimizerSteps: 'u' } } } } }), []);
+  // An explicit cleanup sequence is recorded as given.
+  assert.deepEqual(standardJsonSettingsMismatches(artifact(stepsU), { settings: { optimizer: { enabled: true, runs: 200, details: { yulDetails: { optimizerSteps: 'u:fDnTOcmuO' } } } } }), []);
+  // 0.8.22 to 0.8.25 append fDnTOcmu; 0.8.18 to 0.8.21 append fDnTOc.
+  const stepsU25 = { optimizer: { runs: 200, details: { ...presetDetails, yulDetails: { stackAllocation: true, optimizerSteps: 'u:fDnTOcmu' } } } };
+  assert.deepEqual(standardJsonSettingsMismatches(artifact(stepsU25, '0.8.25+commit.b61c2a91'), { settings: { optimizer: { enabled: true, runs: 200, details: { yulDetails: { optimizerSteps: 'u' } } } } }), []);
+  const { simpleCounterForLoopUncheckedIncrement, ...presetDetails0819 } = presetDetails;
+  const stepsU19 = { optimizer: { runs: 200, details: { ...presetDetails0819, yulDetails: { stackAllocation: true, optimizerSteps: 'u:fDnTOc' } } } };
+  assert.deepEqual(standardJsonSettingsMismatches(artifact(stepsU19, '0.8.19+commit.7dd6d404'), { settings: { optimizer: { enabled: true, runs: 200, details: { yulDetails: { optimizerSteps: 'u' } } } } }), []);
+  // Before 0.8.18 the sequence is recorded unchanged.
+  const stepsU17 = { optimizer: { runs: 200, details: { ...presetDetails0819, yulDetails: { stackAllocation: true, optimizerSteps: 'u' } } } };
+  assert.deepEqual(standardJsonSettingsMismatches(artifact(stepsU17, '0.8.17+commit.8df45f5f'), { settings: { optimizer: { enabled: true, runs: 200, details: { yulDetails: { optimizerSteps: 'u' } } } } }), []);
+});
+
+test('reports an optimizerSteps sequence that differs from the artifact', () => {
+  assert.deepEqual(standardJsonSettingsMismatches(artifact(stepsU), { settings: { optimizer: { enabled: true, runs: 200, details: { yulDetails: { optimizerSteps: 'dhfoDgvulfnTUtnIf' } } } } }), [
+    'optimizer.details.yulDetails.optimizerSteps: artifact u:fDnTOcmuO, standard JSON dhfoDgvulfnTUtnIf:fDnTOcmuO',
+  ]);
+  // A different cleanup sequence is a different build too.
+  assert.deepEqual(standardJsonSettingsMismatches(artifact(stepsU), { settings: { optimizer: { enabled: true, runs: 200, details: { yulDetails: { optimizerSteps: 'u:' } } } } }), [
+    'optimizer.details.yulDetails.optimizerSteps: artifact u:fDnTOcmuO, standard JSON u:',
+  ]);
+});
+
+test('uses the optimizer preset of the artifact compiler version', () => {
+  // solc 0.5.x leaves the Yul optimizer out of the enabled preset, so
+  // { yul = false } keeps the metadata at enabled: true.
+  assert.deepEqual(standardJsonSettingsMismatches(artifact({ optimizer: { enabled: true, runs: 200 } }, solc0816), { settings: { optimizer: { enabled: true, runs: 200, details: { yul: false } } } }), []);
+  // { yul = true } on 0.5.16 records details, without inliner or simpleCounterForLoopUncheckedIncrement.
+  const yulOn0516 = { optimizer: { runs: 200, details: { peephole: true, jumpdestRemover: true, orderLiterals: true, deduplicate: true, cse: true, constantOptimizer: true, yul: true, yulDetails: { stackAllocation: true } } } };
+  assert.deepEqual(standardJsonSettingsMismatches(artifact(yulOn0516, solc0816), { settings: { optimizer: { enabled: true, runs: 200, details: { yul: true } } } }), []);
+  // Each is refused against the other's bundle.
+  assert.deepEqual(standardJsonSettingsMismatches(artifact({ optimizer: { enabled: true, runs: 200 } }, solc0816), { settings: { optimizer: { enabled: true, runs: 200, details: { yul: true } } } }), [
+    'optimizer.details.yul: artifact false, standard JSON true',
+  ]);
+  assert.deepEqual(standardJsonSettingsMismatches(artifact(yulOn0516, solc0816), { settings: { optimizer: { enabled: true, runs: 200 } } }), [
+    'optimizer.details.yul: artifact true, standard JSON false',
+  ]);
+});
+
 test('extracts the unset variable forge names when foundry.toml interpolation fails', () => {
   const stderr = 'Error: environment variable `TENDERLY_PUBLIC_RPC_URL` not found\n\nContext:\n- environment variable not found';
   assert.equal(missingConfigEnvVar(stderr), 'TENDERLY_PUBLIC_RPC_URL');

@@ -157,31 +157,45 @@ type SolcOptimizerSettings = {
 // any `details`. The metadata records `enabled` only when the resulting
 // components equal one of these presets; otherwise it records the fully
 // expanded `details` and no `enabled` (for example optimizer_details =
-// { yul = false } with the optimizer on).
-const SOLC_OPTIMIZER_PRESETS: Record<"true" | "false", Record<string, boolean>> = {
-  false: {
+// { yul = false } with the optimizer on). The presets depend on the compiler:
+// the Yul optimizer joined the enabled preset in 0.6.0, and the metadata
+// lists inliner from 0.8.2 and simpleCounterForLoopUncheckedIncrement from
+// 0.8.22 (solc's OptimiserSettings.h and CompilerStack.cpp at those tags).
+function solcOptimizerPreset(enabled: boolean, version: SolcVersion | undefined): Record<string, boolean> {
+  const atLeast = (minor: number, patch: number) =>
+    version === undefined || version[0] > minor || (version[0] === minor && version[1] >= patch);
+  const preset: Record<string, boolean> = {
     peephole: true,
-    inliner: false,
     jumpdestRemover: true,
-    orderLiterals: false,
-    deduplicate: false,
-    cse: false,
-    constantOptimizer: false,
-    yul: false,
-    simpleCounterForLoopUncheckedIncrement: true,
-  },
-  true: {
-    peephole: true,
-    inliner: true,
-    jumpdestRemover: true,
-    orderLiterals: true,
-    deduplicate: true,
-    cse: true,
-    constantOptimizer: true,
-    yul: true,
-    simpleCounterForLoopUncheckedIncrement: true,
-  },
-};
+    orderLiterals: enabled,
+    deduplicate: enabled,
+    cse: enabled,
+    constantOptimizer: enabled,
+    yul: enabled && atLeast(6, 0),
+  };
+  if (atLeast(8, 2)) preset.inliner = enabled;
+  if (atLeast(8, 22)) preset.simpleCounterForLoopUncheckedIncrement = true;
+  return preset;
+}
+
+// [minor, patch] of a 0.x solc version such as "0.8.26+commit.8a97fa7a".
+type SolcVersion = [number, number];
+function parseSolcVersion(version: string | undefined): SolcVersion | undefined {
+  const match = version?.match(/^v?0\.(\d+)\.(\d+)/);
+  return match ? [Number(match[1]), Number(match[2])] : undefined;
+}
+
+// From 0.8.18 the metadata records optimizerSteps as "<steps>:<cleanup>",
+// filling in the version's default cleanup sequence when the configured one
+// has no ':' (so "u" becomes "u:fDnTOcmuO" on 0.8.26). Earlier compilers
+// record the string as given. Defaults from solc's OptimiserSettings.h:
+// fDnTOc in 0.8.18, fDnTOcmu in 0.8.22, fDnTOcmuO in 0.8.26 (unchanged
+// through 0.8.38). A later default change makes the guard refuse, not pass.
+function metadataOptimizerSteps(steps: string, version: SolcVersion | undefined): string {
+  if (steps.includes(":") || version === undefined || version[0] !== 8 || version[1] < 18) return steps;
+  const cleanup = version[1] >= 26 ? "fDnTOcmuO" : version[1] >= 22 ? "fDnTOcmu" : "fDnTOc";
+  return `${steps}:${cleanup}`;
+}
 
 // Compares the optimizer components the bytecode was built with, not the raw
 // keys: the artifact metadata and forge's standard JSON spell the same
@@ -189,7 +203,9 @@ const SOLC_OPTIMIZER_PRESETS: Record<"true" | "false", Record<string, boolean>> 
 function optimizerSettingsMismatches(
   expected: SolcOptimizerSettings | undefined,
   actual: SolcOptimizerSettings | undefined,
+  compilerVersion: string | undefined,
 ): Array<[string, unknown, unknown]> {
+  const version = parseSolcVersion(compilerVersion);
   const actualEnabled = actual?.enabled ?? false;
   const actualDetails = actual?.details ?? {};
   const pairs: Array<[string, unknown, unknown]> = [];
@@ -200,7 +216,7 @@ function optimizerSettingsMismatches(
     if (expectedEnabled === actualEnabled) {
       // Details in the standard JSON must leave the components on the preset
       // the artifact records.
-      const preset = SOLC_OPTIMIZER_PRESETS[expectedEnabled ? "true" : "false"];
+      const preset = solcOptimizerPreset(expectedEnabled, version);
       for (const [key, got] of Object.entries(actualDetails)) {
         if (typeof got === "boolean" && key in preset) pairs.push([`optimizer.details.${key}`, preset[key], got]);
       }
@@ -208,7 +224,7 @@ function optimizerSettingsMismatches(
   } else {
     // Components the standard JSON leaves unset come from the preset its
     // `enabled` selects.
-    const preset = SOLC_OPTIMIZER_PRESETS[actualEnabled ? "true" : "false"];
+    const preset = solcOptimizerPreset(actualEnabled, version);
     for (const [key, want] of Object.entries(expectedDetails)) {
       if (typeof want !== "boolean") continue;
       const got = actualDetails[key] ?? preset[key];
@@ -216,8 +232,9 @@ function optimizerSettingsMismatches(
     }
     // solc leaves yulDetails out of the metadata in some configurations, so
     // only keys both sides set are comparable.
-    for (const [key, got] of Object.entries(actualDetails.yulDetails ?? {})) {
+    for (const [key, raw] of Object.entries(actualDetails.yulDetails ?? {})) {
       const want = expectedDetails.yulDetails?.[key];
+      const got = key === "optimizerSteps" && typeof raw === "string" ? metadataOptimizerSteps(raw, version) : raw;
       if (want !== undefined) pairs.push([`optimizer.details.yulDetails.${key}`, want, got]);
     }
   }
@@ -239,7 +256,7 @@ export function standardJsonSettingsMismatches(
   const actual = (standardJsonInput as { settings?: { optimizer?: SolcOptimizerSettings; evmVersion?: string; viaIR?: boolean; metadata?: { bytecodeHash?: string } } } | null)?.settings;
   if (!expected) return [];
   const pairs: Array<[string, unknown, unknown]> = [
-    ...optimizerSettingsMismatches(expected.optimizer, actual?.optimizer),
+    ...optimizerSettingsMismatches(expected.optimizer, actual?.optimizer, artifact.metadata?.compiler?.version),
     ["viaIR", expected.viaIR ?? false, actual?.viaIR ?? false],
     ["evmVersion", expected.evmVersion, expected.evmVersion === undefined ? undefined : actual?.evmVersion],
     // solc defaults bytecodeHash to ipfs when the setting is absent.
