@@ -190,7 +190,7 @@ function rawInitcodePointerStep(
   if (target.kind !== 'call' || !target.create2) return undefined;
   const label = decodeUrlEncodingForDisplay(target.id);
   if (targetIndex < sourceIndex) return [{ stepId: target.id, label }];
-  return [{ stepId: target.id, label, disabledReason: `Later raw initcode step — lands after this ${lands}` }];
+  return [{ stepId: target.id, label, disabledReason: `Later raw initcode step, lands after this ${lands}` }];
 }
 
 export function eligiblePointerSteps(

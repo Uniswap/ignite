@@ -182,10 +182,10 @@ describe('eligiblePointerSteps', () => {
 
     const deployOptions = eligiblePointerSteps(state, 'deploy-B');
     expect(deployOptions).toContainEqual({ stepId: 'factory', label: 'factory' });
-    expect(deployOptions).toContainEqual({ stepId: 'later-factory', label: 'later-factory', disabledReason: 'Later raw initcode step — lands after this deployment' });
+    expect(deployOptions).toContainEqual({ stepId: 'later-factory', label: 'later-factory', disabledReason: 'Later raw initcode step, lands after this deployment' });
     const callOptions = callArgumentPointerSteps(state, 'call');
     expect(callOptions).toContainEqual({ stepId: 'factory', label: 'factory' });
-    expect(callOptions).toContainEqual({ stepId: 'later-factory', label: 'later-factory', disabledReason: 'Later raw initcode step — lands after this call' });
+    expect(callOptions).toContainEqual({ stepId: 'later-factory', label: 'later-factory', disabledReason: 'Later raw initcode step, lands after this call' });
     expect(callOptions.map((option) => option.stepId)).not.toContain('call');
   });
 
