@@ -34,6 +34,7 @@ import { triggerToast } from '../../../store/middleware/toastListener';
 import InstallPluginDialog from '../../../components/plugins/InstallPluginDialog';
 import { selectWorkflowDocument } from '../../../store/features/workflows/workflowsSlice';
 import RawCallData from '../components/RawCallData';
+import Create2CallSummary from '../components/Create2CallSummary';
 import { explorerAddressUrl } from '../../deployments/explorerLinks';
 import { getRepoName } from '../../../utils/repo';
 
@@ -90,7 +91,7 @@ export function workflowStepLabels(
   plan: {
     steps: Array<
       | { id: string; kind: 'deploy'; contractId: string }
-      | { id: string; kind: 'call'; signature?: string; data?: string }
+      | { id: string; kind: 'call'; signature?: string; data?: string; create2?: { mode?: string } }
     >;
   },
   contracts: Array<{ id: string; contractName: string }>
@@ -105,7 +106,9 @@ export function workflowStepLabels(
           ? `Call ${step.signature}`
           : step.data
             ? `Raw call #${index + 1}`
-            : `Call #${index + 1}`,
+            : step.create2
+              ? `${step.create2.mode === 'create' ? 'Create' : 'Create2'} initcode #${index + 1}`
+              : `Call #${index + 1}`,
     ])
   );
 }
@@ -146,7 +149,7 @@ export default function ReviewStep({ plan }: ReviewStepProps) {
   const rawCalls = useMemo(
     () =>
       plan.steps.flatMap((step) =>
-        step.kind === 'call' && step.data ? [{ step, data: step.data }] : []
+        step.kind === 'call' && (step.data || step.create2) ? [step] : []
       ),
     [plan]
   );
@@ -363,29 +366,46 @@ export default function ReviewStep({ plan }: ReviewStepProps) {
           <div>
             <span className="eyebrow">Raw calldata</span>
             <p className="text-sm text-muted mt-1">
-              These calls send the bytes below verbatim. Check them before
-              launching.
+              These calls send the bytes below verbatim; initcode calls append
+              their ABI-encoded inputs. Check them before launching.
             </p>
           </div>
           <div className="glass-list">
-            {rawCalls.map(({ step, data }) => (
+            {rawCalls.map((step) => (
               <div key={step.id} className="list-row grid gap-2 min-w-0">
                 <div className="flex flex-wrap gap-x-3 gap-y-1">
                   <span className="font-medium">{stepLabels[step.id]}</span>
-                  <span className="text-muted">to</span>
-                  <span className="mono-data break-all">
-                    {step.target.kind === 'address'
-                      ? step.target.address
-                      : step.target.kind === 'book'
-                        ? `book: ${decodeUrlEncodingForDisplay(step.target.name)}`
-                        : (stepLabels[step.target.stepId] ??
-                          decodeUrlEncodingForDisplay(step.target.stepId))}
-                  </span>
-                  {step.targetPerChain && (
-                    <span className="chip">per-chain target</span>
+                  {step.create2?.mode === 'create' ? (
+                    <span className="text-muted">
+                      contract creation (no to)
+                    </span>
+                  ) : (
+                    <>
+                      <span className="text-muted">to</span>
+                      <span className="mono-data break-all">
+                        {step.target.kind === 'address'
+                          ? step.target.address
+                          : step.target.kind === 'book'
+                            ? `book: ${decodeUrlEncodingForDisplay(step.target.name)}`
+                            : (stepLabels[step.target.stepId] ??
+                              decodeUrlEncodingForDisplay(step.target.stepId))}
+                      </span>
+                      {step.targetPerChain && (
+                        <span className="chip">per-chain target</span>
+                      )}
+                    </>
                   )}
                 </div>
-                <RawCallData data={data} />
+                {step.create2 ? (
+                  <Create2CallSummary
+                    create2={step.create2}
+                    args={step.args}
+                    argsPerChain={step.argsPerChain}
+                    stepLabel={(id) => stepLabels[id] ?? decodeUrlEncodingForDisplay(id)}
+                  />
+                ) : (
+                  step.data && <RawCallData data={step.data} />
+                )}
               </div>
             ))}
           </div>

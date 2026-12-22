@@ -159,11 +159,13 @@ describe('workflow deploy drafts', () => {
         steps: [
           { id: 'raw', kind: 'call', data: '0x6000' },
           { id: 'empty', kind: 'call' },
+          { id: 'c2', kind: 'call', create2: { salt: `0x${'0'.repeat(64)}`, initcode: '0x6000' } },
+          { id: 'c1', kind: 'call', create2: { mode: 'create', initcode: '0x6000' } },
         ].map((step) => ({ ...step, target })) as never,
       },
       []
     );
-    expect(labels).toEqual({ raw: 'Raw call #1', empty: 'Call #2' });
+    expect(labels).toEqual({ raw: 'Raw call #1', empty: 'Call #2', c2: 'Create2 initcode #3', c1: 'Create initcode #4' });
   });
 
   it('toggles inclusion by step id and records a confirmed external resolution', () => {
