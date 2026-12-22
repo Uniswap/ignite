@@ -12,6 +12,7 @@ import type { ArtifactLocation } from '@ignite/api';
 import { useAppDispatch, useAppSelector } from '../../../../store';
 import {
   addContracts,
+  draftIsActive,
   removeContract,
 } from '../../../../store/features/deployments/deployDraftSlice';
 import { contractSourceId } from '../../../../utils/contractSourceId';
@@ -90,7 +91,9 @@ export default function ArtifactBrowser({
   const navigate = useNavigate();
   const dispatch = useAppDispatch();
   const draftContracts = useAppSelector((state) => state.deployDraft.contracts);
-  const draftActive = draftContracts.length > 0;
+  // A calls-only workflow draft (an ownership handover) has no contracts but is
+  // still open: selections are additions to it, not the start of a new draft.
+  const draftActive = useAppSelector((state) => draftIsActive(state.deployDraft));
   const addedIds = useMemo(
     () => new Set(draftContracts.map((contract) => contract.id)),
     [draftContracts]
