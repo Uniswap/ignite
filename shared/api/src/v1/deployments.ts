@@ -121,7 +121,9 @@ export type DeployStrategy =
   | { kind: 'create2'; salt: Hex32; saltPerChain?: Record<string, Hex32>; acknowledgeDeployed?: AckMap }
   | { kind: 'create3'; salt: Hex32; saltPerChain?: Record<string, Hex32>; acknowledgeDeployed?: AckMap }
   | { kind: 'plugin'; pluginId: string; params?: Record<string, unknown>; salt?: Hex32; saltPerChain?: Record<string, Hex32>; prepared?: Record<string, { initcodeHash: Hex32; predictedAddress: Hex }>; acknowledgeDeployed?: AckMap };
-export type CallTarget = { kind: 'step'; stepId: string } | { kind: 'address'; address: Hex };
+// A `book` target names an address book entry. It exists only before
+// validation: book resolution replaces it with a per-chain `address` target.
+export type CallTarget = { kind: 'step'; stepId: string } | { kind: 'address'; address: Hex } | { kind: 'book'; name: string };
 export interface CallStep {
   id: string; kind: 'call'; target: CallTarget; targetPerChain?: Record<string, CallTarget>;
   signature?: string; payable?: boolean; args?: ArgValues; argsPerChain?: Record<string, Partial<ArgValues>>;
@@ -246,6 +248,7 @@ export const DeployStrategySchema = z.discriminatedUnion('kind', [
 export const CallTargetSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('step'), stepId: z.string().min(1) }),
   z.object({ kind: z.literal('address'), address: AddressSchema }),
+  z.object({ kind: z.literal('book'), name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/) }).strict(),
 ]) satisfies z.ZodType<CallTarget>;
 
 export const DeployStepSchema = z.object({

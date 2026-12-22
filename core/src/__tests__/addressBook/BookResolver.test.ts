@@ -206,4 +206,36 @@ describe('book pointer resolution', () => {
       expect.objectContaining({ stepId: 'proxy', argPath: 'args.data.$encode.owner', entry: 'treasury', address }),
     ]);
   });
+
+  // Handover calls target contracts that already exist; a book target names
+  // them per chain instead of a placeholder deploy step.
+  describe('book call targets', () => {
+    const owner = '0x2222222222222222222222222222222222222222' as const;
+    const handover = (): DeploymentPlan => ({
+      ...plan(address),
+      steps: [
+        ...plan(address).steps,
+        { id: 'handover', kind: 'call', target: { kind: 'book', name: 'treasury' }, signature: 'transferOwnership(address)', args: { arg0: owner } },
+      ],
+    });
+
+    it('freezes the target to each chain\'s entry address and records provenance', async () => {
+      const result = await resolveBookPointers(handover(), frozen, 'profile', undefined, { books });
+      const step = result.plan.steps[1]!;
+      if (step.kind !== 'call') throw new Error('expected a call step');
+      expect(step.target).toEqual({ kind: 'address', address });
+      // Compared case-insensitively: the chain-10 fixture is not checksummed.
+      const lower = (target?: { kind: string; address?: string }) => ({ kind: target?.kind, address: target?.address?.toLowerCase() });
+      expect(lower(step.targetPerChain?.['1'])).toEqual({ kind: 'address', address: address.toLowerCase() });
+      expect(lower(step.targetPerChain?.['10'])).toEqual({ kind: 'address', address: '0x876543210fedcba9876543210fedcba987654321' });
+      expect(result.bookResolutions?.['10']).toContainEqual(expect.objectContaining({ stepId: 'handover', argPath: 'target', entry: 'treasury' }));
+      expect(result.bookHashes).toEqual({ local: hash });
+    });
+
+    it('fails loudly when the target entry is missing', async () => {
+      const missing = handover();
+      (missing.steps[1] as { target: unknown }).target = { kind: 'book', name: 'nobody' };
+      await expect(resolveBookPointers(missing, frozen, 'profile', undefined, { books })).rejects.toMatchObject({ code: 'BOOK_ENTRY_UNRESOLVED' });
+    });
+  });
 });

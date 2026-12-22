@@ -24,9 +24,9 @@ export async function resolveBookPointers(
   workflow: WorkflowRunBinding | undefined,
   deps: BookResolverDeps = { books: new AddressBookService() },
 ): Promise<{ plan: DeploymentPlan; bookResolutions?: BookResolutions; bookHashes?: Record<string, string> }> {
-  if (!containsBook(plan.steps)) return { plan };
+  if (!containsBook(plan.steps) && !hasBookTarget(plan)) return { plan };
   const next = globalThis.structuredClone(plan);
-  const needsBook = next.chains.some((chainId) => next.steps.some((step) => containsBook(mergeArgs(step, chainId))));
+  const needsBook = hasBookTarget(next) || next.chains.some((chainId) => next.steps.some((step) => containsBook(mergeArgs(step, chainId))));
   if (!needsBook) {
     stripBookPointers(next);
     return { plan: next };
@@ -36,6 +36,19 @@ export async function resolveBookPointers(
   for (const chainId of next.chains) {
     const resolutions: NonNullable<BookResolutions[string]> = [];
     for (const step of next.steps) {
+      // A book target becomes this chain's literal address target before the
+      // ABI lookup below, so calls to book entries resolve like address calls.
+      if (step.kind === 'call') {
+        const target = step.targetPerChain?.[String(chainId)] ?? step.target;
+        if (target.kind === 'book') {
+          const entry = book.file.entries.find((candidate) => candidate.name === target.name);
+          const address = entry && resolveBookEntry(entry, chainId);
+          if (!entry || !address)
+            throw new IgniteError(`Address book entry ${target.name} is unresolved on chain ${chainId} at target`, 'BOOK_ENTRY_UNRESOLVED', { stepId: step.id, argPath: 'target', entry: target.name, chainId });
+          resolutions.push({ stepId: step.id, argPath: 'target', entry: entry.name, address, source: book.source, bookHash: book.bookHash });
+          (step.targetPerChain ??= {})[String(chainId)] = { kind: 'address', address };
+        }
+      }
       const input = step.kind === 'deploy'
         ? frozen[step.contractId]?.abi
         : resolveCallTargetAbi(next, step, chainId, frozen);
@@ -73,6 +86,9 @@ export async function resolveBookPointers(
     }
     if (resolutions.length) bookResolutions[String(chainId)] = resolutions;
   }
+  // Every chain now has an address target, so the global book target goes.
+  for (const step of next.steps)
+    if (step.kind === 'call' && step.target.kind === 'book') step.target = step.targetPerChain![String(next.chains[0])]!;
   stripBookPointers(next);
   return {
     plan: next,
@@ -151,6 +167,10 @@ function resolveValue(parameter: AbiParameter, value: unknown, path: string, con
     }));
   }
   return value;
+}
+
+function hasBookTarget(plan: DeploymentPlan): boolean {
+  return plan.steps.some((step) => step.kind === 'call' && [step.target, ...Object.values(step.targetPerChain ?? {})].some((target) => target.kind === 'book'));
 }
 
 function containsBook(value: unknown): boolean {
