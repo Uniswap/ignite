@@ -1380,7 +1380,10 @@ export class DeployEngine {
     // The CREATE2 proxy does not put the created address in the receipt, so
     // the predicted runtime code is the only confirmation signal. Probe for
     // it rather than trusting one read (see waitForDeterministicCode).
-    const deterministic = planStep?.kind === 'deploy' && planStep.strategy?.kind !== undefined && planStep.strategy.kind !== 'create';
+    // A create2 call creates through the proxy too, so it confirms the same
+    // way: code must appear at the predicted address before it is recorded.
+    const create2Call = planStep?.kind === 'call' && planStep.create2 !== undefined;
+    const deterministic = create2Call || (planStep?.kind === 'deploy' && planStep.strategy?.kind !== undefined && planStep.strategy.kind !== 'create');
     const deterministicCodePresent = !deterministic || !laneStep.predictedAddress
       ? true
       : receipt.status === 'success' &&
@@ -1471,7 +1474,7 @@ export class DeployEngine {
           };
         } else {
           step.status = 'confirmed';
-          if (planStep?.kind === 'deploy')
+          if (planStep?.kind === 'deploy' || create2Call)
             step.address = deterministic
               ? lane.steps[lane.currentStepIndex].predictedAddress
               : receipt.contractAddress ?? undefined;

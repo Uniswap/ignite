@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { encodeFunctionResult, getContractAddress, keccak256 } from 'viem';
+import { concatHex, encodeAbiParameters, encodeFunctionResult, getContractAddress, keccak256 } from 'viem';
 import type {
   DeploymentPlan,
   DeployStep,
@@ -355,6 +355,42 @@ describe('DeployEngine', () => {
     const run = await launchDefault(harness, plan);
     await eventually(async () => (await harness.engine.get('p1', run.id))?.status === 'completed', 'raw call run completed');
     expect(harness.executed[1]).toMatchObject({ to: CREATE2_PROXY_ADDRESS, data });
+  });
+
+  // A create2 call creates through the proxy, so like a create2 deploy it may
+  // only record its address once code exists there.
+  describe('create2 call steps', () => {
+    const salt = `0x${'00'.repeat(32)}` as const;
+    const fullInitcode = concatHex(['0x6000', encodeAbiParameters([{ type: 'address' }], [ADDRESS])]);
+    const predictedAddress = predictCreate2Address(salt, initcodeHashOf(fullInitcode));
+    const create2Plan = () => makePlan({ chains: [1], steps: [
+      { id: 'v2', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, create2: { salt, initcode: '0x6000', inputs: [{ name: 'feeToSetter', type: 'address' }] }, args: { feeToSetter: ADDRESS } },
+    ] });
+
+    it('sends salt, initcode and args, then records the created address once code is present', async () => {
+      const plan = create2Plan();
+      let deployed = false;
+      const harness = makeEngine({
+        validate: async () => ({ ...validated(plan), predicted: { '1': { v2: { salt, initcodeHash: initcodeHashOf(fullInitcode), predictedAddress } } } }),
+        getCode: async () => (deployed ? '0x01' : '0x'),
+      });
+      const run = await launchDefault(harness, plan);
+      await eventually(() => { if (harness.executed.length) deployed = true; return harness.executed.length > 0; }, 'create2 call submitted');
+      expect(harness.executed[0]).toMatchObject({ to: CREATE2_PROXY_ADDRESS, data: concatHex([salt, fullInitcode]) });
+      await eventually(async () => (await harness.engine.get('p1', run.id))?.status === 'completed', 'create2 call completed');
+      expect((await harness.engine.get('p1', run.id))!.lanes['1'].steps[0]).toMatchObject({ status: 'confirmed', address: predictedAddress });
+    });
+
+    it('pauses instead of recording an address when no code appears', async () => {
+      const plan = create2Plan();
+      const harness = makeEngine({
+        validate: async () => ({ ...validated(plan), predicted: { '1': { v2: { salt, initcodeHash: initcodeHashOf(fullInitcode), predictedAddress } } } }),
+        getCode: async () => '0x',
+      });
+      const run = await launchDefault(harness, plan);
+      await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].pause?.reason === 'created-code-missing', 'create2 call paused');
+      expect((await harness.engine.get('p1', run.id))!.lanes['1'].steps[0].address).toBeUndefined();
+    });
   });
 
   it('rejects argument edits on a raw-data call step', async () => {

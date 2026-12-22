@@ -1,8 +1,8 @@
 import { encodeDeployData, encodeFunctionData, getContractAddress, type Abi, type AbiParameter } from 'viem';
-import { CREATE2_PROXY_ADDRESS, CREATEX_ADDRESS, type DeploymentPlan, type DeployStep, type FrozenInputs, type Hex, type Hex32 } from '@ignite/api';
+import { CREATE2_PROXY_ADDRESS, CREATEX_ADDRESS, type CallStep, type DeploymentPlan, type DeployStep, type FrozenInputs, type Hex, type Hex32 } from '@ignite/api';
 import { effectiveSalt, initcodeHashOf, predictCreate2Address, create2Calldata } from './create2.js';
 import { create3Calldata, predictPlanCreate3Address } from './create3.js';
-import { callAbiItem, callStepData, callTargetAbi, dynamicDeterministicStepIds, effectiveValue, resolveSigner, resolveStepValues, toConstructorArgs, validateDependencies } from './resolver.js';
+import { callAbiItem, callStepData, callTargetAbi, create2CallAddress, create2CallInitcode, dynamicDeterministicStepIds, effectiveValue, resolveSigner, resolveStepValues, toConstructorArgs, validateDependencies } from './resolver.js';
 import { flattenLinkReferences, linkBytecode } from './linking.js';
 import type { DeploymentTypeService } from './DeploymentTypeService.js';
 
@@ -48,12 +48,16 @@ export function predictPlanAddresses(plan: DeploymentPlan, frozen: FrozenInputs,
   validateDependencies(plan);
   const predicted: Predictions = {};
   const dynamic = dynamicDeterministicStepIds(plan, chainId);
-  const remaining = plan.steps.filter((step): step is DeployStep => step.kind === 'deploy' && !dynamic.has(step.id) && (step.strategy?.kind === 'create2' || step.strategy?.kind === 'create3' || step.strategy?.kind === 'plugin'));
+  const remaining = plan.steps.filter((step): step is DeployStep | CallStep => step.kind === 'call'
+    ? step.create2 !== undefined
+    : !dynamic.has(step.id) && (step.strategy?.kind === 'create2' || step.strategy?.kind === 'create3' || step.strategy?.kind === 'plugin'));
+  const unresolved = (id: string) => predicted[id]?.predictedAddress ?? (() => { throw new Error('unresolved'); })();
   while (remaining.length) {
     let firstRealError: unknown;
     const next = remaining.find((step) => {
       try {
-        buildInitcode(step, frozen[step.contractId]!, chainId, (id) => predicted[id]?.predictedAddress ?? (() => { throw new Error('unresolved'); })(), { frozen, contracts: plan.contracts });
+        if (step.kind === 'call') create2CallValues(plan, step, chainId, frozen, unresolved);
+        else buildInitcode(step, frozen[step.contractId]!, chainId, unresolved, { frozen, contracts: plan.contracts });
         return true;
       } catch (error) {
         // A pointer at a not-yet-predicted create2 step means "try later";
@@ -64,6 +68,14 @@ export function predictPlanAddresses(plan: DeploymentPlan, frozen: FrozenInputs,
     });
     if (!next && firstRealError) throw firstRealError;
     if (!next) throw new Error('Unable to resolve create2 predictions after dependency validation');
+    if (next.kind === 'call') {
+      // A create2 call's address depends on its resolved args (feeToSetter,
+      // a $ref, a $book entry), so it is predicted like a create2 deploy.
+      const args = create2CallValues(plan, next, chainId, frozen, (id) => predicted[id]!.predictedAddress);
+      predicted[next.id] = { salt: next.create2!.salt, initcodeHash: initcodeHashOf(create2CallInitcode(next, args)), predictedAddress: create2CallAddress(next, args, CREATE2_PROXY_ADDRESS) };
+      remaining.splice(remaining.indexOf(next), 1);
+      continue;
+    }
     const strategy = next.strategy!;
     const salt = effectiveSalt(strategy as Extract<typeof strategy, { kind: 'create2' | 'create3' | 'plugin' }>, chainId);
     if (!salt) throw new Error(`No salt is available for ${next.id}`);
@@ -73,6 +85,11 @@ export function predictPlanAddresses(plan: DeploymentPlan, frozen: FrozenInputs,
     remaining.splice(remaining.indexOf(next), 1);
   }
   return predicted;
+}
+
+function create2CallValues(plan: DeploymentPlan, step: CallStep, chainId: number, frozen: FrozenInputs, resolveRef: (id: string) => Hex) {
+  const fn = callAbiItem(step, chainId);
+  return resolveStepValues(step, chainId, resolveRef, fn?.inputs ?? [], { frozen, contracts: plan.contracts }).args;
 }
 
 /** One review-time view: static commitments plus disposable dynamic estimates. */
@@ -185,7 +202,7 @@ export function buildSchedule(plan: DeploymentPlan, frozen: FrozenInputs, chainI
       const fn = callAbiItem(step, chainId, callTargetAbi(plan, step, chainId, frozen));
       const values = resolveStepValues(step, chainId, addresses, fn?.inputs ?? [], { frozen, contracts: plan.contracts });
       const data = callStepData(step, fn, values.args);
-      return { stepId: step.id, kind: 'tx', from, to: values.target!, data, value: effectiveValue(step, chainId) };
+      return { stepId: step.id, kind: 'tx', from, to: values.target!, data, value: effectiveValue(step, chainId), ...(step.create2 && predictions[step.id] ? { predictedAddress: predictions[step.id]!.predictedAddress } : {}) };
     }
     const strategy = step.strategy ?? { kind: 'create' as const };
     const data = buildInitcode(step, frozen[step.contractId]!, chainId, addresses, { frozen, contracts: plan.contracts });

@@ -1,6 +1,6 @@
 // Canonical deployment-plan resolution. Validation and execution share these
 // rules so a per-chain preview cannot diverge from the transaction submitted.
-import { encodeFunctionData, isAddress, parseAbiItem, toFunctionSignature, type AbiFunction, type AbiParameter } from 'viem';
+import { concatHex, encodeAbiParameters, encodeFunctionData, isAddress, keccak256, parseAbiItem, toFunctionSignature, type AbiFunction, type AbiParameter } from 'viem';
 import type {
   ArgValues,
   CallStep,
@@ -11,10 +11,12 @@ import type {
   SignerRef,
   Step,
   Hex,
+  Hex32,
   LibraryBinding,
 } from '@ignite/api';
 import { EncodedCallValueSchema, isValueRef } from '@ignite/api';
 import { ErrorCodes, IgniteError } from '../types/errors.js';
+import { predictCreate2Address } from './create2.js';
 
 export function argKeysForAbi(abiInputs: { name?: string }[]): string[] {
   return abiInputs.map((input, index) => input.name || `arg${index}`);
@@ -164,6 +166,10 @@ export function mergeCallTarget(step: CallStep, chainId: number): CallStep['targ
 export function callTargetAbi(plan: DeploymentPlan, step: CallStep, chainId: number, frozen: FrozenInputs): unknown {
   const target = mergeCallTarget(step, chainId);
   if (target.kind !== 'step') return undefined;
+  // A create2 call has no compiled artifact; it carries the created
+  // contract's ABI itself so later calls can target it by step.
+  const created = plan.steps.find((candidate): candidate is CallStep => candidate.id === target.stepId && candidate.kind === 'call');
+  if (created?.create2) return created.create2.abi;
   const targetStep = plan.steps.find(
     (candidate): candidate is DeployStep => candidate.id === target.stepId && candidate.kind === 'deploy'
   );
@@ -181,6 +187,10 @@ export function callTargetAbi(plan: DeploymentPlan, step: CallStep, chainId: num
 // ABI is authoritative) and an arbitrary address (parsed signature).
 // Signatures compare via viem's canonical form so tuple parameters match.
 export function callAbiItem(step: CallStep, chainId: number, frozenAbi?: unknown): AbiFunction | undefined {
+  // A create2 call's args fill create2.inputs. Exposing them as a synthetic
+  // function lets the shared argument path resolve $ref, $book and per-chain
+  // values for them exactly as it does for any call or constructor.
+  if (step.create2) return { type: 'function', name: 'create2', stateMutability: 'nonpayable', inputs: (step.create2.inputs ?? []) as AbiParameter[], outputs: [] };
   if (!step.signature) return undefined;
   let item: AbiFunction | undefined;
   const target = mergeCallTarget(step, chainId);
@@ -202,7 +212,33 @@ export function callAbiItem(step: CallStep, chainId: number, frozenAbi?: unknown
 
 export function callStepData(step: CallStep, fn: AbiFunction | undefined, args: ArgValues): Hex {
   if (step.data !== undefined) return step.data;
+  if (step.create2) return concatHex([step.create2.salt, create2CallInitcode(step, args)]);
   return fn ? encodeFunctionData({ abi: [fn], functionName: fn.name, args: toConstructorArgs(fn.inputs, args, 'call') as never }) : '0x';
+}
+
+/** Full initcode of a create2 call: the fixed initcode followed by its ABI-encoded args. */
+export function create2CallInitcode(step: CallStep, args: ArgValues): Hex {
+  const create2 = step.create2!;
+  const inputs = (create2.inputs ?? []) as AbiParameter[];
+  if (!inputs.length) return create2.initcode;
+  for (const [index, input] of inputs.entries())
+    if (!Object.prototype.hasOwnProperty.call(args, input.name || `arg${index}`))
+      throw new IgniteError(`create2 call ${step.id} is missing argument ${input.name}`, ErrorCodes.ARG_TYPE_MISMATCH, { stepId: step.id, field: `args.${input.name}` });
+  return concatHex([create2.initcode, encodeAbiParameters(inputs, toConstructorArgs(inputs, args, 'call') as never)]);
+}
+
+/** Address the CREATE2 proxy creates for a create2 call with these resolved args. */
+export function create2CallAddress(step: CallStep, args: ArgValues, proxy: Hex): Hex {
+  // Same derivation and formatting as a create2 deploy step's prediction.
+  return predictCreate2Address(step.create2!.salt, keccak256(create2CallInitcode(step, args)) as Hex32, proxy);
+}
+
+// Strategy a pointer target resolves with. A create2 call creates through the
+// proxy at an address predicted from its args, so it resolves like a create2
+// deploy. Any other call step creates nothing and cannot be pointed at.
+function refTargetStrategy(step: Step): { kind: string } | undefined {
+  if (step.kind === 'deploy') return step.strategy ?? { kind: 'create' };
+  return step.create2 ? { kind: 'create2' } : undefined;
 }
 
 export function validateDependencies(plan: DeploymentPlan): void {
@@ -221,19 +257,24 @@ export function validateDependencies(plan: DeploymentPlan): void {
         // a later plain-create step can never resolve.
         for (const ref of collectRefs(current.step, chainId).filter((entry) => entry.path !== 'target')) {
           const refTarget = byId.get(ref.stepId);
-          if (!refTarget || refTarget.step.kind !== 'deploy') throw new IgniteError(`Pointer target ${ref.stepId} is not a deploy step`, 'POINTER_TARGET_NOT_DEPLOY', { stepId: ref.stepId });
-          const refStrategy = refTarget.step.strategy ?? { kind: 'create' as const };
+          const refStrategy = refTarget && refTargetStrategy(refTarget.step);
+          if (!refTarget || !refStrategy) throw new IgniteError(`Pointer target ${ref.stepId} is not a deploy step`, 'POINTER_TARGET_NOT_DEPLOY', { stepId: ref.stepId });
           if (refStrategy.kind === 'create' && refTarget.index >= current.index) throw new IgniteError(`Call argument ${ref.path} references later create step ${ref.stepId}`, 'POINTER_FORWARD_CREATE', { stepId: ref.stepId, path: ref.path });
           if (dynamic.has(ref.stepId) && refTarget.index >= current.index) throw new IgniteError(`Call argument ${ref.path} references later dynamic step ${ref.stepId}`, 'POINTER_FORWARD_CREATE', { stepId: ref.stepId, path: ref.path });
         }
+        // A create2 call's own args fix its address, so its refs join the
+        // prediction graph exactly like a create2 deploy's inputs.
+        if (current.step.create2)
+          for (const ref of collectRefs(current.step, chainId).filter((entry) => entry.path !== 'target'))
+            if (refTargetStrategy(byId.get(ref.stepId)!.step)?.kind !== 'create') graph.set(id, [...(graph.get(id) ?? []), ref.stepId]);
         continue;
       }
       const strategy = current.step.strategy ?? { kind: 'create' as const };
       const refs = collectRefs(current.step, chainId).filter((ref) => ref.path !== 'target');
       for (const ref of refs) {
         const target = byId.get(ref.stepId);
-        if (!target || target.step.kind !== 'deploy') throw new IgniteError(`Pointer target ${ref.stepId} is not a deploy step`, 'POINTER_TARGET_NOT_DEPLOY', { stepId: ref.stepId });
-        const targetStrategy = target.step.strategy ?? { kind: 'create' as const };
+        const targetStrategy = target && refTargetStrategy(target.step);
+        if (!target || !targetStrategy) throw new IgniteError(`Pointer target ${ref.stepId} is not a deploy step`, 'POINTER_TARGET_NOT_DEPLOY', { stepId: ref.stepId });
         if (strategy.kind === 'create' && dynamic.has(ref.stepId) && target.index >= current.index)
           throw new IgniteError(`Create step references later dynamic step ${ref.stepId}`, 'POINTER_FORWARD_CREATE', { stepId: ref.stepId, path: ref.path });
         if (strategy.kind !== 'create' && targetStrategy.kind === 'create' && target.index >= current.index) throw new IgniteError(`Create2 input ${ref.path} references non-concrete create step ${ref.stepId} (later in this lane)`, 'CREATE2_POINTER_NOT_CONCRETE', { stepId: ref.stepId, path: ref.path });

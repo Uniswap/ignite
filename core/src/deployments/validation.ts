@@ -984,8 +984,11 @@ async function validateCreate2(
       step.kind === 'deploy' &&
       (step.strategy?.kind === 'create2' || step.strategy?.kind === 'create3' || step.strategy?.kind === 'plugin')
   );
-  if (!deterministic.length) return { item: success('No create2 steps') };
-  const usesCreate2Proxy = deterministic.some((step) => step.strategy?.kind !== 'create3');
+  // create2 calls also create through the proxy: they need the proxy check,
+  // a prediction seeded into the lane, and an occupied-address check.
+  const create2Calls = plan.steps.filter((step): step is import('@ignite/api').CallStep => step.kind === 'call' && step.create2 !== undefined);
+  if (!deterministic.length && !create2Calls.length) return { item: success('No create2 steps') };
+  const usesCreate2Proxy = create2Calls.length > 0 || deterministic.some((step) => step.strategy?.kind !== 'create3');
   const usesCreateX = deterministic.some((step) => step.strategy?.kind === 'create3');
   if (freezeError || !rpcUrl)
     return {
@@ -1138,6 +1141,19 @@ async function validateCreate2(
               predictedAddress: current.predictedAddress,
               initcodeHash: current.initcodeHash,
             }
+          ),
+        };
+    }
+    for (const step of create2Calls) {
+      const current = predictions[step.id];
+      if (!current) throw new Error(`No predicted address for create2 call ${step.id}`);
+      const code = await client.getCode({ address: current.predictedAddress });
+      if (code && code !== '0x')
+        return {
+          item: failure(
+            'CREATE2_ALREADY_DEPLOYED',
+            `Code already exists at ${current.predictedAddress}`,
+            { stepId: step.id, predictedAddress: current.predictedAddress, initcodeHash: current.initcodeHash }
           ),
         };
     }

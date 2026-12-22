@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { DeploymentPlan, FrozenInputs } from '@ignite/api';
-import { getContractAddress, toFunctionSelector } from 'viem';
+import { concatHex, encodeAbiParameters, getContractAddress, keccak256, toFunctionSelector } from 'viem';
 import { CREATE2_PROXY_ADDRESS, CREATEX_ADDRESS } from '@ignite/api';
 import { buildRuntimeCode, buildSchedule, computeCreateAddresses, predictPlanAddresses } from '../../deployments/schedule.js';
 import { create3Calldata } from '../../deployments/create3.js';
+import { predictCreate2Address } from '../../deployments/create2.js';
 
 const from = '0x0000000000000000000000000000000000000001' as const;
 const plan: DeploymentPlan = { schemaVersion: 1, contracts: [{ id: 'c', repoPathOrUrl: '/repo', frameworkId: 'f', artifactPath: 'x', contractName: 'C', sourcePath: 'C.sol' }], chains: [1], signers: { global: { pluginId: 'p', accountId: 'a', address: from } }, steps: [{ id: 'create', kind: 'deploy', contractId: 'c' }] };
@@ -55,6 +56,49 @@ describe('execution schedule', () => {
     expect(entries[1]).toMatchObject({ stepId: 'raw', kind: 'tx', to: CREATE2_PROXY_ADDRESS, data });
     expect(entries[2]).toMatchObject({ stepId: 'ping', data: toFunctionSelector('ping()') });
     expect(entries[3]).toMatchObject({ stepId: 'empty', data: '0x' });
+  });
+
+  describe('create2 call steps', () => {
+    // Fixed initcode whose constructor takes one address, like the legacy
+    // v2 Factory initcode taking feeToSetter.
+    const salt = `0x${'00'.repeat(32)}` as const;
+    const initcode = '0x6000' as const;
+    const owner = '0x1111111111111111111111111111111111111111' as const;
+    const other = '0x2222222222222222222222222222222222222222' as const;
+    const create2Plan = (feeToSetter: unknown): DeploymentPlan => ({ ...plan, steps: [
+      { id: 'v2', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, create2: { salt, initcode, inputs: [{ name: 'feeToSetter', type: 'address' }] }, args: { feeToSetter } },
+      { id: 'router', kind: 'call', target: { kind: 'address', address: from }, signature: 'setFactory(address factory)', args: { factory: { $ref: { kind: 'step', stepId: 'v2' } } } },
+    ] });
+    const signers = new Map<string, `0x${string}`>([['v2', from], ['router', from]]);
+    const expected = (feeToSetter: `0x${string}`) => {
+      const full = concatHex([initcode, encodeAbiParameters([{ type: 'address' }], [feeToSetter])]);
+      return { full, address: predictCreate2Address(salt, keccak256(full) as `0x${string}`) };
+    };
+
+    it('sends salt, initcode and the ABI-encoded args, and predicts the created address', () => {
+      const entries = buildSchedule(create2Plan(owner), frozen, 1, { signers });
+      const { full, address } = expected(owner);
+      expect(entries[0]).toMatchObject({ stepId: 'v2', kind: 'tx', to: CREATE2_PROXY_ADDRESS, data: concatHex([salt, full]), predictedAddress: address });
+    });
+
+    it('gives a different address for a different feeToSetter', () => {
+      const a = predictPlanAddresses(create2Plan(owner), frozen, 1).v2!.predictedAddress;
+      const b = predictPlanAddresses(create2Plan(other), frozen, 1).v2!.predictedAddress;
+      expect(a).toBe(expected(owner).address);
+      expect(b).toBe(expected(other).address);
+      expect(a).not.toBe(b);
+    });
+
+    it('lets a later step $ref the created address', () => {
+      const entries = buildSchedule(create2Plan(owner), frozen, 1, { signers });
+      const factory = expected(owner).address.slice(2).toLowerCase();
+      expect((entries[1]!.data as string).toLowerCase()).toContain(factory);
+    });
+
+    it('fails loudly when an input has no argument', () => {
+      const missing: DeploymentPlan = { ...plan, steps: [{ id: 'v2', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, create2: { salt, initcode, inputs: [{ name: 'feeToSetter', type: 'address' }] } }] };
+      expect(() => buildSchedule(missing, frozen, 1, { signers })).toThrow(/missing argument feeToSetter/);
+    });
   });
 
   it('create2 tx entries target the canonical proxy', () => {

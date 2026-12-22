@@ -126,9 +126,18 @@ export interface CallStep {
   id: string; kind: 'call'; target: CallTarget; targetPerChain?: Record<string, CallTarget>;
   signature?: string; payable?: boolean; args?: ArgValues; argsPerChain?: Record<string, Partial<ArgValues>>;
   data?: Hex;
+  create2?: Create2CallData;
   value?: string; valuePerChain?: Record<string, string>; gasOverrides?: GasOverrides;
   gasOverridesPerChain?: Record<string, Partial<GasOverrides>>; signerOverride?: SignerCascade;
 }
+// A call to the CREATE2 proxy built from fixed initcode, for contracts that
+// must deploy from exact legacy bytes rather than a source build. The step's
+// `args` (and `argsPerChain`) fill `inputs` and are ABI-encoded after the
+// initcode, so constructor arguments can be per-chain values, $book pointers
+// or $ref pointers. The created address is predicted and recorded on the
+// step, so later steps can $ref it like any deploy step. `abi` describes the
+// created contract so later call steps can target this step by function.
+export interface Create2CallData { salt: Hex32; initcode: Hex; inputs?: Array<{ name: string; type: string }>; abi?: unknown[] }
 export type Step = DeployStep | CallStep;
 
 export interface DeploymentPlan {
@@ -275,13 +284,39 @@ export function rawCallDataIssues(step: { data?: unknown } & Partial<Record<(typ
     if (step[field] !== undefined) ctx.addIssue({ code: 'custom', message: `data is mutually exclusive with ${field}`, path: [field] });
 }
 
+export const Create2CallDataSchema = z.object({
+  salt: Hex32Schema,
+  initcode: RawCallDataSchema,
+  inputs: z.array(z.object({ name: z.string().min(1), type: z.string().min(1) }).strict()).max(32).optional(),
+  // ABI of the created contract, for calls that target this step.
+  abi: z.array(z.unknown()).max(512).optional(),
+}).strict() satisfies z.ZodType<Create2CallData>;
+// A create2 call's own initcode replaces data and signature. args stay
+// allowed: they fill create2.inputs.
+export const CREATE2_CALL_EXCLUSIVE_FIELDS = ['data', 'signature', 'payable'] as const;
+export function create2CallIssues(step: { create2?: Create2CallData; target?: CallTarget; targetPerChain?: Record<string, CallTarget>; args?: ArgValues; argsPerChain?: Record<string, Partial<ArgValues>> } & Partial<Record<(typeof CREATE2_CALL_EXCLUSIVE_FIELDS)[number], unknown>>, ctx: z.RefinementCtx): void {
+  if (step.create2 === undefined) return;
+  for (const field of CREATE2_CALL_EXCLUSIVE_FIELDS)
+    if (step[field] !== undefined) ctx.addIssue({ code: 'custom', message: `create2 is mutually exclusive with ${field}`, path: [field] });
+  const proxy = CREATE2_PROXY_ADDRESS.toLowerCase();
+  const targets = [step.target, ...Object.values(step.targetPerChain ?? {})];
+  if (targets.some((target) => !target || target.kind !== 'address' || target.address.toLowerCase() !== proxy))
+    ctx.addIssue({ code: 'custom', message: `create2 calls must target the CREATE2 proxy ${CREATE2_PROXY_ADDRESS}`, path: ['target'] });
+  const names = new Set((step.create2.inputs ?? []).map((input) => input.name));
+  if (names.size !== (step.create2.inputs ?? []).length) ctx.addIssue({ code: 'custom', message: 'create2 input names must be unique', path: ['create2', 'inputs'] });
+  for (const values of [step.args, ...Object.values(step.argsPerChain ?? {})])
+    for (const key of Object.keys(values ?? {}))
+      if (!names.has(key)) ctx.addIssue({ code: 'custom', message: `argument ${key} is not a create2 input`, path: ['args', key] });
+}
+
 export const CallStepSchema = z.object({
   id: z.string().min(1), kind: z.literal('call'), target: CallTargetSchema,
   targetPerChain: z.record(ChainIdKeySchema, CallTargetSchema).optional(), signature: z.string().min(1).optional(), payable: z.boolean().optional(),
-  args: ArgValuesSchema.optional(), argsPerChain: z.record(ChainIdKeySchema, ArgValuesSchema).optional(), data: RawCallDataSchema.optional(), value: DecimalStringSchema.optional(), valuePerChain: z.record(ChainIdKeySchema, DecimalStringSchema).optional(),
+  args: ArgValuesSchema.optional(), argsPerChain: z.record(ChainIdKeySchema, ArgValuesSchema).optional(), data: RawCallDataSchema.optional(), create2: Create2CallDataSchema.optional(), value: DecimalStringSchema.optional(), valuePerChain: z.record(ChainIdKeySchema, DecimalStringSchema).optional(),
   gasOverrides: GasOverridesSchema.optional(), gasOverridesPerChain: z.record(ChainIdKeySchema, GasOverridesSchema.partial()).optional(), signerOverride: SignerCascadeSchema.optional(),
 }).superRefine((step, ctx) => {
   rawCallDataIssues(step, ctx);
+  create2CallIssues(step, ctx);
   if ((step.value !== undefined || step.valuePerChain !== undefined) && step.signature !== undefined && step.payable !== true)
     ctx.addIssue({ code: 'custom', message: 'call value requires payable: true when signature is present', path: ['payable'] });
 }) satisfies z.ZodType<CallStep>;
@@ -306,7 +341,8 @@ export const DeploymentPlanSchema = createRequestSchema<DeploymentPlan>(
     if (duplicate(plan.steps.map((step) => step.id))) ctx.addIssue({ code: 'custom', message: 'step ids must be unique', path: ['steps'] });
     if (new Set(plan.chains).size !== plan.chains.length) ctx.addIssue({ code: 'custom', message: 'chains must be unique', path: ['chains'] });
     const ids = new Set(plan.contracts.map((contract) => contract.id));
-    const deployIds = new Set(plan.steps.filter((step): step is DeployStep => step.kind === 'deploy').map((step) => step.id));
+    // A create2 call creates a contract too, so it can be pointed at and called.
+    const deployIds = new Set(plan.steps.filter((step) => step.kind === 'deploy' || step.create2 !== undefined).map((step) => step.id));
     const checkDeployId = (stepId: string, path: (string | number)[]) => { if (!deployIds.has(stepId)) ctx.addIssue({ code: 'custom', message: 'pointer, target, and library stepIds must name deploy steps', path }); };
     const visitRefs = (value: unknown, path: (string | number)[]) => {
       if (isValueRef(value)) { checkDeployId(value.$ref.stepId, path); return; }
