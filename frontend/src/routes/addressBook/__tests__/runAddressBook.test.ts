@@ -142,7 +142,7 @@ describe('run address book generation', () => {
         { stepId: 'set-owner', status: 'confirmed', attempts: [] },
       ] } },
     } as unknown as RunRecord;
-    expect(addressBookCandidatesFromRun(run)).toMatchObject([{ stepId: 'v2-factory', name: 'v2-factory', entry: { name: 'v2-factory', address: one } }]);
+    expect(addressBookCandidatesFromRun(run)).toMatchObject([{ stepId: 'v2-factory', name: 'v2-factory', entry: { name: 'v2-factory', perChain: { '1': one } } }]);
   });
 
   it('still collapses to global when every plan chain confirmed the same address', () => {
