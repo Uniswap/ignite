@@ -5,6 +5,8 @@ import {
   Create3SaltProtectionSchema,
   Hex32Schema,
   LibraryBindingSchema,
+  RawCallDataSchema,
+  Create2CallDataSchema,
   SignerCascadeSchema,
   ExternalResolutionSchema,
   makeWorkflowDocumentSchema,
@@ -55,6 +57,8 @@ const DraftCallStepSchema = z.object({
   targetPerChain: z.record(z.string(), CallTargetSchema).optional(),
   signature: z.string().optional(),
   payable: z.boolean().optional(),
+  data: RawCallDataSchema.optional(),
+  create2: Create2CallDataSchema.optional(),
   args: z.record(z.string(), z.unknown()).optional(),
   argsPerChain: z
     .record(z.string(), z.record(z.string(), z.unknown()))

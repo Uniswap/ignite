@@ -171,6 +171,8 @@ function stepFromDraft(
         : {}),
       ...(step.signature ? { signature: step.signature } : {}),
       ...(step.payable ? { payable: true } : {}),
+      ...(step.data ? { data: step.data } : {}),
+      ...(step.create2 ? { create2: step.create2 } : {}),
       ...common,
     };
   }

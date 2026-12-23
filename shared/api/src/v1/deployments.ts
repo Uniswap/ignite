@@ -127,9 +127,22 @@ export type CallTarget = { kind: 'step'; stepId: string } | { kind: 'address'; a
 export interface CallStep {
   id: string; kind: 'call'; target: CallTarget; targetPerChain?: Record<string, CallTarget>;
   signature?: string; payable?: boolean; args?: ArgValues; argsPerChain?: Record<string, Partial<ArgValues>>;
+  data?: Hex;
+  create2?: Create2CallData;
   value?: string; valuePerChain?: Record<string, string>; gasOverrides?: GasOverrides;
   gasOverridesPerChain?: Record<string, Partial<GasOverrides>>; signerOverride?: SignerCascade;
 }
+// A call to the CREATE2 proxy built from fixed initcode, for contracts that
+// must deploy from exact legacy bytes rather than a source build. The step's
+// `args` (and `argsPerChain`) fill `inputs` and are ABI-encoded after the
+// initcode, so constructor arguments can be per-chain values, $book pointers
+// or $ref pointers. The created address is predicted and recorded on the
+// step, so later steps can $ref it like any deploy step. `abi` describes the
+// created contract so later call steps can target this step by function.
+// mode 'create2' (default) sends salt ‖ initcode ‖ args to the CREATE2 proxy;
+// mode 'create' sends initcode ‖ args as a plain contract creation (no `to`),
+// the way the v2 Factory and UniversalRouter were deployed on past chains.
+export interface Create2CallData { mode?: 'create2' | 'create'; salt?: Hex32; initcode: Hex; inputs?: Array<{ name: string; type: string }>; abi?: unknown[] }
 export type Step = DeployStep | CallStep;
 
 export interface DeploymentPlan {
@@ -264,12 +277,64 @@ export const DeployStepSchema = z.object({
   acknowledgeUnverifiedBytecode: z.literal(true).optional(),
 }) satisfies z.ZodType<DeployStep>;
 
+// Raw call data is sent verbatim. The cap fits a CREATE2-proxy deploy of a
+// maximum-size (EIP-3860) initcode: a 32-byte salt plus 49152 bytes.
+export const MAX_RAW_CALL_DATA_BYTES = 32 + 49_152;
+export const RawCallDataSchema = z.string()
+  .max(2 + 2 * MAX_RAW_CALL_DATA_BYTES, `data must not exceed ${MAX_RAW_CALL_DATA_BYTES} bytes`)
+  .regex(/^0x(?:[0-9a-fA-F]{2})+$/, 'data must be non-empty, even-length hex') as z.ZodType<Hex>;
+export const RAW_CALL_DATA_EXCLUSIVE_FIELDS = ['signature', 'payable', 'args', 'argsPerChain'] as const;
+export function rawCallDataIssues(step: { data?: unknown } & Partial<Record<(typeof RAW_CALL_DATA_EXCLUSIVE_FIELDS)[number], unknown>>, ctx: z.RefinementCtx): void {
+  if (step.data === undefined) return;
+  for (const field of RAW_CALL_DATA_EXCLUSIVE_FIELDS)
+    if (step[field] !== undefined) ctx.addIssue({ code: 'custom', message: `data is mutually exclusive with ${field}`, path: [field] });
+}
+
+// Elementary Solidity ABI types, optionally as (nested) arrays. Inputs carry
+// no components, so tuples cannot be described and are rejected too.
+const INT_BITS = '(?:8|16|24|32|40|48|56|64|72|80|88|96|104|112|120|128|136|144|152|160|168|176|184|192|200|208|216|224|232|240|248|256)';
+const ABI_ELEMENTARY_TYPE = new RegExp(`^(?:address|bool|string|bytes(?:[1-9]|[12][0-9]|3[0-2])?|u?int${INT_BITS}?)(?:\\[(?:[1-9][0-9]*)?\\])*$`);
+export function isAbiElementaryType(type: string): boolean { return ABI_ELEMENTARY_TYPE.test(type); }
+
+export const Create2CallDataSchema = z.object({
+  mode: z.enum(['create2', 'create']).optional(),
+  salt: Hex32Schema.optional(),
+  initcode: RawCallDataSchema,
+  inputs: z.array(z.object({ name: z.string().min(1), type: z.string().min(1).superRefine((type, ctx) => { if (!isAbiElementaryType(type)) ctx.addIssue({ code: 'custom', message: `${type} is not a Solidity ABI type` }); }) }).strict()).max(32).optional(),
+  // ABI of the created contract, for calls that target this step.
+  abi: z.array(z.unknown()).max(512).optional(),
+}).strict() satisfies z.ZodType<Create2CallData>;
+// A create2 call's own initcode replaces data and signature. args stay
+// allowed: they fill create2.inputs.
+export const CREATE2_CALL_EXCLUSIVE_FIELDS = ['data', 'signature', 'payable'] as const;
+export function create2CallIssues(step: { create2?: Create2CallData; target?: CallTarget; targetPerChain?: Record<string, CallTarget>; args?: ArgValues; argsPerChain?: Record<string, Partial<ArgValues>> } & Partial<Record<(typeof CREATE2_CALL_EXCLUSIVE_FIELDS)[number], unknown>>, ctx: z.RefinementCtx): void {
+  if (step.create2 === undefined) return;
+  for (const field of CREATE2_CALL_EXCLUSIVE_FIELDS)
+    if (step[field] !== undefined) ctx.addIssue({ code: 'custom', message: `create2 is mutually exclusive with ${field}`, path: [field] });
+  const plainCreate = step.create2.mode === 'create';
+  if (!plainCreate && !step.create2.salt) ctx.addIssue({ code: 'custom', message: 'create2 mode requires a salt', path: ['create2', 'salt'] });
+  if (plainCreate && step.create2.salt) ctx.addIssue({ code: 'custom', message: 'create mode takes no salt', path: ['create2', 'salt'] });
+  // create mode sends no `to`; the target is still the CREATE2 proxy so the
+  // step validates the same way and can switch modes without other edits.
+  const proxy = CREATE2_PROXY_ADDRESS.toLowerCase();
+  const targets = [step.target, ...Object.values(step.targetPerChain ?? {})];
+  if (targets.some((target) => !target || target.kind !== 'address' || target.address.toLowerCase() !== proxy))
+    ctx.addIssue({ code: 'custom', message: `create2 calls must target the CREATE2 proxy ${CREATE2_PROXY_ADDRESS}`, path: ['target'] });
+  const names = new Set((step.create2.inputs ?? []).map((input) => input.name));
+  if (names.size !== (step.create2.inputs ?? []).length) ctx.addIssue({ code: 'custom', message: 'create2 input names must be unique', path: ['create2', 'inputs'] });
+  for (const values of [step.args, ...Object.values(step.argsPerChain ?? {})])
+    for (const key of Object.keys(values ?? {}))
+      if (!names.has(key)) ctx.addIssue({ code: 'custom', message: `argument ${key} is not a create2 input`, path: ['args', key] });
+}
+
 export const CallStepSchema = z.object({
   id: z.string().min(1), kind: z.literal('call'), target: CallTargetSchema,
   targetPerChain: z.record(ChainIdKeySchema, CallTargetSchema).optional(), signature: z.string().min(1).optional(), payable: z.boolean().optional(),
-  args: ArgValuesSchema.optional(), argsPerChain: z.record(ChainIdKeySchema, ArgValuesSchema).optional(), value: DecimalStringSchema.optional(), valuePerChain: z.record(ChainIdKeySchema, DecimalStringSchema).optional(),
+  args: ArgValuesSchema.optional(), argsPerChain: z.record(ChainIdKeySchema, ArgValuesSchema).optional(), data: RawCallDataSchema.optional(), create2: Create2CallDataSchema.optional(), value: DecimalStringSchema.optional(), valuePerChain: z.record(ChainIdKeySchema, DecimalStringSchema).optional(),
   gasOverrides: GasOverridesSchema.optional(), gasOverridesPerChain: z.record(ChainIdKeySchema, GasOverridesSchema.partial()).optional(), signerOverride: SignerCascadeSchema.optional(),
 }).superRefine((step, ctx) => {
+  rawCallDataIssues(step, ctx);
+  create2CallIssues(step, ctx);
   if ((step.value !== undefined || step.valuePerChain !== undefined) && step.signature !== undefined && step.payable !== true)
     ctx.addIssue({ code: 'custom', message: 'call value requires payable: true when signature is present', path: ['payable'] });
 }) satisfies z.ZodType<CallStep>;
@@ -286,9 +351,14 @@ export const DeploymentPlanSchema = createRequestSchema<DeploymentPlan>(
     chains: z.array(z.number().int().positive()),
     signers: SignerCascadeSchema,
   }).superRefine((plan, ctx) => {
-    // A plan of calls to existing addresses or address book entries (an
-    // ownership handover) needs no contract; anything that deploys does.
-    const callsOnly = plan.steps.length > 0 && plan.steps.every((step) => step.kind === 'call' && step.target.kind !== 'step' && Object.values(step.targetPerChain ?? {}).every((target) => target.kind !== 'step'));
+    // A plan of calls needs no contract when nothing in it is compiled: calls
+    // to existing addresses or address book entries (an ownership handover),
+    // create2 calls that carry their own initcode, and calls to the contracts
+    // those create2 calls create. A deploy step, or a call targeting one, needs
+    // a contract.
+    const initcodeStepIds = new Set(plan.steps.flatMap((step) => (step.kind === 'call' && step.create2 ? [step.id] : [])));
+    const noCompiledTarget = (target: { kind: string; stepId?: string }) => target.kind !== 'step' || initcodeStepIds.has(target.stepId!);
+    const callsOnly = plan.steps.length > 0 && plan.steps.every((step) => step.kind === 'call' && noCompiledTarget(step.target) && Object.values(step.targetPerChain ?? {}).every(noCompiledTarget));
     if (plan.contracts.length === 0 && !callsOnly) ctx.addIssue({ code: 'custom', message: 'at least one contract is required', path: ['contracts'] });
     if (plan.steps.length === 0) ctx.addIssue({ code: 'custom', message: 'at least one step is required', path: ['steps'] });
     if (plan.chains.length === 0) ctx.addIssue({ code: 'custom', message: 'at least one chain is required', path: ['chains'] });
@@ -297,7 +367,8 @@ export const DeploymentPlanSchema = createRequestSchema<DeploymentPlan>(
     if (duplicate(plan.steps.map((step) => step.id))) ctx.addIssue({ code: 'custom', message: 'step ids must be unique', path: ['steps'] });
     if (new Set(plan.chains).size !== plan.chains.length) ctx.addIssue({ code: 'custom', message: 'chains must be unique', path: ['chains'] });
     const ids = new Set(plan.contracts.map((contract) => contract.id));
-    const deployIds = new Set(plan.steps.filter((step): step is DeployStep => step.kind === 'deploy').map((step) => step.id));
+    // A create2 call creates a contract too, so it can be pointed at and called.
+    const deployIds = new Set(plan.steps.filter((step) => step.kind === 'deploy' || step.create2 !== undefined).map((step) => step.id));
     const checkDeployId = (stepId: string, path: (string | number)[]) => { if (!deployIds.has(stepId)) ctx.addIssue({ code: 'custom', message: 'pointer, target, and library stepIds must name deploy steps', path }); };
     const visitRefs = (value: unknown, path: (string | number)[]) => {
       if (isValueRef(value)) { checkDeployId(value.$ref.stepId, path); return; }

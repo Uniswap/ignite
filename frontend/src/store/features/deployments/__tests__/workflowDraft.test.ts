@@ -123,6 +123,14 @@ describe('workflow deploy drafts', () => {
     expect(workflowDocumentFromDraft(state).steps[1]).toMatchObject(contractTypeDocument.steps[1]);
   });
 
+  it('round-trips raw call data from a workflow through the draft and back', () => {
+    const raw = { id: 'raw', kind: 'call' as const, target: { kind: 'address' as const, address: `0x${'4'.repeat(40)}` }, data: `0x${'11'.repeat(32)}6000` };
+    const rawDocument: WorkflowDocument = { ...document, steps: [...document.steps, raw] };
+    const state = deployDraftReducer(undefined, hydrateWorkflowDraft({ repoPathOrUrl: '/workspace', name: 'release', docHash: 'b'.repeat(64), document: rawDocument }));
+    expect(state.steps.find((step) => step.id === 'raw')).toMatchObject({ data: raw.data });
+    expect(workflowDocumentFromDraft(state).steps.find((step) => step.id === 'raw')).toEqual(raw);
+  });
+
   it('sanitizes workflow contract names before they reach review labels and default run names', () => {
     const hostile = '\u202eTreasury\u0000\u2066';
     const hostileDocument: WorkflowDocument = {
@@ -147,6 +155,22 @@ describe('workflow deploy drafts', () => {
       'Treasury'
     );
     expect(workflowDefaultRunName(state.contracts)).toBe('Deploy Treasury');
+  });
+
+  it('labels raw-data call steps distinctly from empty calls', () => {
+    const target = { kind: 'address' as const, address: `0x${'4'.repeat(40)}` };
+    const labels = workflowStepLabels(
+      {
+        steps: [
+          { id: 'raw', kind: 'call', data: '0x6000' },
+          { id: 'empty', kind: 'call' },
+          { id: 'c2', kind: 'call', create2: { salt: `0x${'0'.repeat(64)}`, initcode: '0x6000' } },
+          { id: 'c1', kind: 'call', create2: { mode: 'create', initcode: '0x6000' } },
+        ].map((step) => ({ ...step, target })) as never,
+      },
+      []
+    );
+    expect(labels).toEqual({ raw: 'Raw call #1', empty: 'Call #2', c2: 'Create2 initcode #3', c1: 'Create initcode #4' });
   });
 
   it('toggles inclusion by step id and records a confirmed external resolution', () => {

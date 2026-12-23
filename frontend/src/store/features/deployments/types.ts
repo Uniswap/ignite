@@ -3,6 +3,7 @@ import type {
   ArgValues,
   CallTarget,
   ContractSource,
+  Create2CallData,
   Create3SaltProtection,
   DeployStep,
   GasOverrides,
@@ -47,6 +48,10 @@ export interface DraftCallStep {
   targetPerChain?: Record<string, CallTarget>;
   signature?: string;
   payable?: boolean;
+  // Exclusive of RAW_CALL_DATA_EXCLUSIVE_FIELDS (enforced by the plan schema).
+  data?: Hex;
+  // Fixed initcode created through the CREATE2 proxy; args fill its inputs.
+  create2?: Create2CallData;
   args?: ArgValues;
   argsPerChain?: Record<string, Partial<ArgValues>>;
   value?: string;

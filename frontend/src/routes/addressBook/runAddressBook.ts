@@ -16,8 +16,9 @@ export function addressBookCandidatesFromRun(
   );
   const used = new Set<string>();
   return run.plan.steps.flatMap((step) => {
-    if (step.kind !== 'deploy' || (onlyStepId && step.id !== onlyStepId))
-      return [];
+    // A create2 call creates a contract too (a raw-initcode v2 Factory).
+    const creates = step.kind === 'deploy' || step.create2 !== undefined;
+    if (!creates || (onlyStepId && step.id !== onlyStepId)) return [];
     const resolutions = Object.fromEntries(
       run.plan.chains.flatMap((chainId) => {
         const result = run.lanes[String(chainId)]?.steps.find(
@@ -36,7 +37,10 @@ export function addressBookCandidatesFromRun(
     );
     const addresses = Object.values(resolutions);
     if (!addresses.length) return [];
-    const base = slugAddressBookName(names.get(step.contractId) ?? step.id);
+    // It has no contract name, so it is named by its step id.
+    const base = slugAddressBookName(
+      (step.kind === 'deploy' ? names.get(step.contractId) : undefined) ?? step.id
+    );
     const name = uniqueName(base, used);
     used.add(name);
     // A global entry resolves on every chain, including chains this run never

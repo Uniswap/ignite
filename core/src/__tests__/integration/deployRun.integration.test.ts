@@ -8,11 +8,17 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import {
+  concatHex,
   createPublicClient,
   createWalletClient,
   defineChain,
+  encodeAbiParameters,
+  encodePacked,
   getAddress,
+  getContractAddress,
   http,
+  keccak256,
+  parseAbi,
   type Hex,
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
@@ -21,6 +27,7 @@ import type {
   DeploymentPlan,
   RunRecord,
 } from '@ignite/api';
+import { CREATE2_PROXY_ADDRESS } from '@ignite/api';
 import { FileSystem } from '../../filesystem/FileSystem.js';
 
 const docker = new Docker();
@@ -426,6 +433,110 @@ async function startDeploymentApp(
   await app.listen({ port: 0, host: '127.0.0.1' });
   return app;
 }
+
+
+// Uniswap v2 Factory must deploy from the legacy initcode (Uniswap/contracts
+// UniswapV2FactoryDeployer.legacyInitcode) so the pair init-code hash stays
+// canonical. A create2 call step deploys it with feeToSetter as an input and
+// records the factory address for later $ref pointers.
+const V2_PAIR_INIT_CODE_HASH = '0x96e8ac4277198ff8b6f785478aa9a39f403cb768dd02cbee326c3e7da348845f' as const;
+const V2_LEGACY_INITCODE = (await fs.readFile(path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'uniswap-v2-factory-legacy-initcode.hex'), 'utf8')).trim() as Hex;
+
+describe.skipIf(!ready)('deployRun: create2 call step deploys the legacy v2 Factory (Docker)', () => {
+  let app: FastifyInstance | undefined;
+  let anvil: Anvil | undefined;
+  let activeEngine: Engine | undefined;
+
+  afterAll(async () => {
+    await activeEngine?.shutdown().catch(() => {});
+    await app?.close().catch(() => {});
+    await anvil?.container.stop({ t: 2 }).catch(() => {});
+  }, 60_000);
+
+  it('creates the factory at its predicted address, records it, and keeps the canonical pair hash', async () => {
+    await assertBuiltinImages();
+    const signerService = await configurePrivateKeySigner();
+    anvil = await startAnvil(CHAIN_A);
+    const endpoints = await seedChainsAndRpc(anvil);
+    activeEngine = new DeployEngine({
+      executeTx: signerService.executeTx.bind(signerService),
+      resolveAccount: signerService.resolveAccount.bind(signerService),
+      validate: (plan, selection, opts) => validatePlan(plan, selection, { profileId: opts?.profileId, listAccounts: async () => (await signerService.listAccounts(true)).providers }),
+      chainMetadata: async (chainId) => ({ name: `Anvil ${chainId}`, nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 } }),
+    });
+    app = await startDeploymentApp(() => activeEngine!);
+    const baseUrl = getBaseUrl(app);
+
+    const salt = `0x${'00'.repeat(32)}` as const;
+    const weth = '0x4200000000000000000000000000000000000006' as const;
+    const plan = makePlan([CHAIN_A]);
+    plan.steps.push(
+      { id: 'v2-factory', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, create2: { salt, initcode: V2_LEGACY_INITCODE, inputs: [{ name: '_feeToSetter', type: 'address' }], abi: parseAbi(['function createPair(address tokenA, address tokenB) returns (address pair)', 'function feeToSetter() view returns (address)', 'function getPair(address, address) view returns (address)']) as unknown as unknown[] }, args: { _feeToSetter: ANVIL_ADDRESS } },
+      { id: 'create-pair', kind: 'call', target: { kind: 'step', stepId: 'v2-factory' }, signature: 'createPair(address,address)', args: { tokenA: { $ref: { kind: 'step', stepId: 'deploy-token' } }, tokenB: weth } },
+    );
+    const fullInitcode = concatHex([V2_LEGACY_INITCODE, encodeAbiParameters([{ type: 'address' }], [ANVIL_ADDRESS])]);
+    const expectedFactory = getContractAddress({ opcode: 'CREATE2', from: CREATE2_PROXY_ADDRESS, salt, bytecodeHash: keccak256(fullInitcode) });
+
+    const validation = await httpJson<{ data: { chains: Record<string, Record<string, { ok: boolean; blocking: boolean; message: string }>> } }>(`${baseUrl}/api/v1/deployments/validate`, { method: 'POST', body: { plan, rpcSelection: { [CHAIN_A]: endpoints[CHAIN_A].id } } });
+    const blocking = Object.values(validation.data.chains).flatMap((checklist) => Object.entries(checklist).filter(([, item]) => item.blocking && !item.ok));
+    expect(blocking, JSON.stringify(blocking)).toEqual([]);
+    const run = await createRun(baseUrl, plan, { [CHAIN_A]: endpoints[CHAIN_A].id }, 'v2-create2-call');
+    const complete = await waitForRun(baseUrl, run.id, (current) => current.status === 'completed');
+    const lane = complete.lanes[String(CHAIN_A)];
+    const factory = lane.steps.find((step) => step.stepId === 'v2-factory')!;
+    const token = lane.steps.find((step) => step.stepId === 'deploy-token')!.address!;
+    expect(factory.status).toBe('confirmed');
+    expect(getAddress(factory.address!)).toBe(expectedFactory);
+
+    const client = createPublicClient({ transport: http(anvil.rpcUrl) });
+    const factoryAbi = parseAbi(['function feeToSetter() view returns (address)', 'function getPair(address,address) view returns (address)']);
+    expect(getAddress(await client.readContract({ address: expectedFactory, abi: factoryAbi, functionName: 'feeToSetter' }))).toBe(ANVIL_ADDRESS);
+    // The pair the factory created must sit where the canonical init-code
+    // hash says, which is what routers, SDKs and UniversalRouter compute.
+    const [token0, token1] = token.toLowerCase() < weth.toLowerCase() ? [token, weth] : [weth, token];
+    const expectedPair = getContractAddress({ opcode: 'CREATE2', from: expectedFactory, salt: keccak256(encodePacked(['address', 'address'], [token0, token1])), bytecodeHash: V2_PAIR_INIT_CODE_HASH });
+    expect(getAddress(await client.readContract({ address: expectedFactory, abi: factoryAbi, functionName: 'getPair', args: [token, weth] }))).toBe(expectedPair);
+  }, 360_000);
+});
+
+describe.skipIf(!ready)('deployRun: create-mode raw initcode deploys the legacy v2 Factory (Docker)', () => {
+  let app: FastifyInstance | undefined;
+  let anvil: Anvil | undefined;
+  let activeEngine: Engine | undefined;
+  afterAll(async () => {
+    await activeEngine?.shutdown().catch(() => {});
+    await app?.close().catch(() => {});
+    await anvil?.container.stop({ t: 2 }).catch(() => {});
+  }, 60_000);
+
+  // Plain CREATE, as the v2 Factory was deployed on HyperEVM, Ink and Elysium.
+  it('creates the factory by plain CREATE and records the receipt address', async () => {
+    await assertBuiltinImages();
+    const signerService = await configurePrivateKeySigner();
+    anvil = await startAnvil(CHAIN_A);
+    const endpoints = await seedChainsAndRpc(anvil);
+    activeEngine = new DeployEngine({
+      executeTx: signerService.executeTx.bind(signerService),
+      resolveAccount: signerService.resolveAccount.bind(signerService),
+      validate: (plan, selection, opts) => validatePlan(plan, selection, { profileId: opts?.profileId, listAccounts: async () => (await signerService.listAccounts(true)).providers }),
+      chainMetadata: async (chainId) => ({ name: `Anvil ${chainId}`, nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 } }),
+    });
+    app = await startDeploymentApp(() => activeEngine!);
+    const baseUrl = getBaseUrl(app);
+    const plan = makePlan([CHAIN_A]);
+    plan.steps.push({ id: 'v2-factory', kind: 'call', target: { kind: 'address', address: CREATE2_PROXY_ADDRESS }, create2: { mode: 'create', initcode: V2_LEGACY_INITCODE, inputs: [{ name: '_feeToSetter', type: 'address' }] }, args: { _feeToSetter: ANVIL_ADDRESS } });
+    const client = createPublicClient({ transport: http(anvil.rpcUrl) });
+    // Token deploy is nonce n, the factory nonce n+1.
+    const nonce = await client.getTransactionCount({ address: ANVIL_ADDRESS });
+    const expectedFactory = getContractAddress({ from: ANVIL_ADDRESS, nonce: BigInt(nonce + 1) });
+    const run = await createRun(baseUrl, plan, { [CHAIN_A]: endpoints[CHAIN_A].id }, 'v2-create-mode');
+    const complete = await waitForRun(baseUrl, run.id, (current) => current.status === 'completed');
+    const factory = complete.lanes[String(CHAIN_A)].steps.find((step) => step.stepId === 'v2-factory')!;
+    expect(factory.status).toBe('confirmed');
+    expect(getAddress(factory.address!)).toBe(expectedFactory);
+    expect(getAddress(await client.readContract({ address: expectedFactory, abi: parseAbi(['function feeToSetter() view returns (address)']), functionName: 'feeToSetter' }))).toBe(ANVIL_ADDRESS);
+  }, 360_000);
+});
 
 function makePlan(
   chains: number[],

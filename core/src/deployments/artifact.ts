@@ -126,7 +126,10 @@ export function renderArtifact(
             }) } : {}),
             ...(step?.kind === 'call' && expected ? (() => {
               const target = mergeCallTarget(step, lane.chainId);
-              return { call: { target: expected.to!, targetSource: target.kind === 'step' ? { stepId: sanitizeText(target.stepId) } : 'literal' as const, ...(step.signature ? { signature: sanitizeText(step.signature) } : {}) } };
+              // A create-mode raw deploy has no `to`; report the contract it created.
+              const callTarget = expected.to ?? laneStep.address;
+              if (!callTarget) return {};
+              return { call: { target: callTarget, targetSource: target.kind === 'step' ? { stepId: sanitizeText(target.stepId) } : 'literal' as const, ...(step.signature ? { signature: sanitizeText(step.signature) } : {}) } };
             })() : {}),
             ...(pointerEntries.length ? { pointers: pointerEntries } : {}),
             ...(proxy ? { proxy } : {}),

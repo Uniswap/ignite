@@ -55,6 +55,16 @@ describe('deployDraftPersistence', () => {
     expect(loadDraft(storage)).toEqual(draft);
   });
 
+  it('round-trips raw call data through storage', () => {
+    const storage = fakeStorage();
+    const base = draftWithContracts();
+    const draft = { ...base, steps: [...base.steps, { id: 'raw', kind: 'call' as const, target: { kind: 'address' as const, address: `0x${'4'.repeat(40)}` as const }, data: `0x${'11'.repeat(32)}6000` as const }] };
+
+    saveDraft(draft, storage);
+
+    expect(loadDraft(storage)?.steps.find((step) => step.id === 'raw')).toEqual(draft.steps.at(-1));
+  });
+
   it('preserves local workflow identity through storage', () => {
     const storage = fakeStorage();
     const draft = {

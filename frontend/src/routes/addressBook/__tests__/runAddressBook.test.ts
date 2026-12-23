@@ -126,6 +126,25 @@ describe('run address book generation', () => {
     expect(addressBookCandidatesFromRun(run)[0]?.entry).toEqual({ name: 'vault', perChain: { '1': one } });
   });
 
+  it('offers the address a create2 call step created, named by its step id', () => {
+    const one = '0x1111111111111111111111111111111111111111' as const;
+    const run = {
+      plan: {
+        chains: [1],
+        contracts: [],
+        steps: [
+          { id: 'v2-factory', kind: 'call', target: { kind: 'address', address: '0x4e59b44847b379578588920cA78FbF26c0B4956C' }, create2: { mode: 'create', initcode: '0x6000' } },
+          { id: 'set-owner', kind: 'call', target: { kind: 'step', stepId: 'v2-factory' }, signature: 'setOwner(address)' },
+        ],
+      },
+      lanes: { '1': { steps: [
+        { stepId: 'v2-factory', status: 'confirmed', address: one, attempts: [] },
+        { stepId: 'set-owner', status: 'confirmed', attempts: [] },
+      ] } },
+    } as unknown as RunRecord;
+    expect(addressBookCandidatesFromRun(run)).toMatchObject([{ stepId: 'v2-factory', name: 'v2-factory', entry: { name: 'v2-factory', perChain: { '1': one } } }]);
+  });
+
   it('still collapses to global when every plan chain confirmed the same address', () => {
     const one = '0x1111111111111111111111111111111111111111' as const;
     const confirmed = { steps: [{ stepId: 'deploy-a', status: 'confirmed', address: one, attempts: [] }] };

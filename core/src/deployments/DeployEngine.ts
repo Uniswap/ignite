@@ -28,13 +28,14 @@ import { sanitizeRunError } from './errors.js';
 import { RunEvents, type RunListener } from './events.js';
 import {
   callAbiItem,
+  callStepData,
   callTargetAbi,
   collectRefs,
+  create2CallAddress,
   effectiveValue,
   mergeGas,
   resolveSigner,
   resolveStepValues,
-  toConstructorArgs,
   validateDependencies,
   dynamicDeterministicStepIds,
 } from './resolver.js';
@@ -400,6 +401,29 @@ export class DeployEngine {
       if (cmd.action === 'accept-deployed') {
         const pausedStep = run.plan.steps[lane.pause.stepIndex];
         const predicted = lane.steps[lane.pause.stepIndex].predictedAddress;
+        // A raw initcode step's address commits to its salt and full initcode,
+        // so code there is this step's contract: record it and move on.
+        if (pausedStep?.kind === 'call' && pausedStep.create2 && pausedStep.create2.mode !== 'create' && predicted) {
+          const code = await this.deps.getCode((await this.rpcFor(run, chainId)).url, predicted);
+          await this.mutate(profileId, runId, (current) => {
+            const target = current.lanes[String(chainId)];
+            const targetStep = target.steps[target.currentStepIndex];
+            if (!code || code === '0x') {
+              target.pause = undefined; target.status = 'running';
+              targetStep.status = 'pending';
+              return;
+            }
+            const expected = targetStep.attempts.find((entry) => entry.id === cmd.attemptId);
+            if (expected) { expected.resolution = 'accept-deployed'; expected.endedAt = iso(this.deps.now()); }
+            targetStep.status = 'skipped'; targetStep.address = predicted;
+            target.currentStepIndex += 1; target.pause = undefined;
+            target.status = target.currentStepIndex >= target.steps.length ? 'completed' : 'running';
+          }, chainId);
+          const result = await this.requireRun(profileId, runId);
+          if (result.lanes[String(chainId)].status === 'running') this.startLane(profileId, runId, chainId);
+          this.resolvedCommands.set(replayKey, result);
+          return result;
+        }
         if (pausedStep?.kind !== 'deploy' || !predicted)
           throw new IgniteError('Only a deterministic deployment can be accepted', ErrorCodes.ILLEGAL_RESOLVE);
         if (pausedStep.strategy?.kind === 'create3')
@@ -1130,11 +1154,28 @@ export class DeployEngine {
     if (step.kind === 'call') {
       const fn = callAbiItem(step, chainId, callTargetAbi(run.plan, step, chainId, run.inputs));
       const values = resolveStepValues(step, chainId, resolveRef, fn?.inputs ?? [], { frozen: run.inputs, contracts: run.plan.contracts });
-      to = values.target!;
+      // create mode is a plain contract creation: no `to`.
+      to = step.create2?.mode === 'create' ? null : values.target!;
       pointers = values.pointers;
-      data = fn
-        ? encodeFunctionData({ abi: [fn], functionName: fn.name, args: toConstructorArgs(fn.inputs, values.args, 'call') as never })
-        : '0x';
+      data = callStepData(step, fn, values.args);
+      if (step.create2 && step.create2.mode !== 'create') {
+        // A raw initcode step creates through the proxy like a create2
+        // deploy, so it gets the same occupied-address check before sending.
+        let predictedAddress: Hex;
+        try { predictedAddress = create2CallAddress(step, values.args, CREATE2_PROXY_ADDRESS); }
+        catch (error) { throw coded('estimation', error instanceof Error ? error.message : String(error)); }
+        if (dynamicDeterministicStepIds(run.plan, chainId).has(step.id)) {
+          // Its args point at a nonce-derived address, so its own address is
+          // only known now; the check runs once the prediction is recorded.
+          jit = { predictedAddress, salt: step.create2.salt!, notes: [] };
+        } else {
+          const committed = lane.steps[stepIndex].predictedAddress;
+          if (committed && committed.toLowerCase() !== predictedAddress.toLowerCase())
+            throw coded('estimation', `Create2 step ${step.id} now predicts ${predictedAddress}, not the reviewed ${committed}`);
+          const code = await this.deps.getCode(rpc.url, predictedAddress);
+          if (code && code !== '0x') throw coded('create2-collision', `Code already exists at predicted address ${predictedAddress}`);
+        }
+      }
     } else {
       const input = run.inputs[step.contractId];
       if (!input) throw coded('estimation', `Frozen input missing for ${step.contractId}`);
@@ -1382,7 +1423,11 @@ export class DeployEngine {
     // The CREATE2 proxy does not put the created address in the receipt, so
     // the predicted runtime code is the only confirmation signal. Probe for
     // it rather than trusting one read (see waitForDeterministicCode).
-    const deterministic = planStep?.kind === 'deploy' && planStep.strategy?.kind !== undefined && planStep.strategy.kind !== 'create';
+    // A create2 call creates through the proxy too, so it confirms the same
+    // way: code must appear at the predicted address before it is recorded.
+    const create2Call = planStep?.kind === 'call' && planStep.create2 !== undefined && planStep.create2.mode !== 'create';
+    const plainCreateCall = planStep?.kind === 'call' && planStep.create2?.mode === 'create';
+    const deterministic = create2Call || (planStep?.kind === 'deploy' && planStep.strategy?.kind !== undefined && planStep.strategy.kind !== 'create');
     const deterministicCodePresent = !deterministic || !laneStep.predictedAddress
       ? true
       : receipt.status === 'success' &&
@@ -1446,7 +1491,7 @@ export class DeployEngine {
             attemptId: attempt.id,
           };
         } else if (
-          planStep?.kind === 'deploy' &&
+          (planStep?.kind === 'deploy' || plainCreateCall) &&
           !deterministic &&
           !receipt.contractAddress
         ) {
@@ -1473,7 +1518,7 @@ export class DeployEngine {
           };
         } else {
           step.status = 'confirmed';
-          if (planStep?.kind === 'deploy')
+          if (planStep?.kind === 'deploy' || create2Call || plainCreateCall)
             step.address = deterministic
               ? lane.steps[lane.currentStepIndex].predictedAddress
               : receipt.contractAddress ?? undefined;
@@ -1741,6 +1786,9 @@ export class DeployEngine {
         throw new IgniteError(`Argument edit for unknown step ${stepId}`, ErrorCodes.ILLEGAL_RESOLVE);
       if (index >= lane.currentStepIndex) {
         const planStep = run.plan.steps[index];
+        // Reject here: the run-record schema would otherwise fail the mutation on data + args.
+        if (planStep.kind === 'call' && planStep.data !== undefined)
+          throw new IgniteError(`Argument edit for raw-data call ${stepId} is not applicable`, ErrorCodes.ILLEGAL_RESOLVE);
         planStep.argsPerChain = {
           ...(planStep.argsPerChain ?? {}),
           [key]: { ...(planStep.argsPerChain?.[key] ?? {}), ...args },
@@ -1812,7 +1860,12 @@ export class DeployEngine {
         const step = draft.plan.steps[index];
         if (step.kind === 'call') {
           const fn = callAbiItem(step, lane.chainId, callTargetAbi(draft.plan, step, lane.chainId, draft.inputs));
-          resolveStepValues(step, lane.chainId, addresses, fn?.inputs ?? [], { frozen: draft.inputs, contracts: draft.plan.contracts });
+          try {
+            resolveStepValues(step, lane.chainId, addresses, fn?.inputs ?? [], { frozen: draft.inputs, contracts: draft.plan.contracts });
+          } catch (error) {
+            if (dynamic.has(step.id) && ((error as { pauseReason?: string }).pauseReason === 'pointer-unresolved' || (error as { code?: string }).code === 'POINTER_UNRESOLVED')) continue;
+            throw error;
+          }
         } else {
           const input = draft.inputs[step.contractId];
           if (!input) throw new Error(`Frozen input missing for ${step.contractId}`);

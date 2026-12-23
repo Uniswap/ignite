@@ -5,6 +5,7 @@ import type {
   ExternalResolution,
   PointerSuggestion,
   PointerSuggestionData,
+  WorkflowDocument,
   WorkflowSource,
 } from '@ignite/api';
 import { apiClient } from '../../../store/api/client';
@@ -27,6 +28,35 @@ export function manualResolution(stepId: string, path: string, chainId: number, 
   const trimmed = address.trim();
   if (!isAddress(trimmed)) return undefined;
   return { stepId, path, chainId, address: trimmed, source: 'manual' };
+}
+
+// What an excluded producer step needs from the operator: a deploy step's
+// source drives suggestions, while a raw initcode step has no source, so its
+// address is entered by hand.
+export type UnboundProducer = { kind: 'source'; source: WorkflowSource } | { kind: 'manual' };
+export function unboundProducer(document: WorkflowDocument, sourceStepId: string): UnboundProducer | undefined {
+  const producer = document.steps.find((step) => step.id === sourceStepId);
+  if (producer?.kind === 'deploy') {
+    const source = document.sources.find((item) => item.id === producer.contractId);
+    return source ? { kind: 'source', source } : undefined;
+  }
+  return producer?.kind === 'call' && producer.create2 ? { kind: 'manual' } : undefined;
+}
+
+function ManualSlotInputs({ slots, description, onConfirm }: { slots: UnboundWorkflowSlot[]; description: string; onConfirm: (resolution: ExternalResolution) => void }) {
+  const [manual, setManual] = useState<Record<string, string>>({});
+  return (
+    <div className="card-milky p-4 grid gap-3">
+      <div className="font-medium">Resolve {slots[0]?.stepId && decodeUrlEncodingForDisplay(slots[0].stepId)} <span className="mono-data">{slots[0]?.path}</span></div>
+      <div className="text-sm text-muted">{description}</div>
+      {slots.map((slot) => { const manualValue = manual[String(slot.chainId)] ?? ''; return <div key={slot.chainId} className="flex items-center gap-2"><input className="input mono-data flex-1" aria-label={`Manual address for chain ${slot.chainId}`} placeholder="0x…" value={manualValue} onChange={(event) => setManual((current) => ({ ...current, [String(slot.chainId)]: event.target.value }))} /><button type="button" className="btn btn-sm btn-secondary" disabled={!manualResolution(slot.stepId, slot.path, slot.chainId, manualValue)} onClick={() => { const resolution = manualResolution(slot.stepId, slot.path, slot.chainId, manualValue); if (resolution) onConfirm(resolution); }}>Use manual</button></div>; })}
+    </div>
+  );
+}
+
+/** Address inputs for slots whose excluded producer is a raw initcode step. */
+export function ManualSlotPicker({ slots, onConfirm }: { slots: UnboundWorkflowSlot[]; onConfirm: (resolution: ExternalResolution) => void }) {
+  return <ManualSlotInputs slots={slots} description="The excluded raw initcode step needs the address of the contract it created on each chain." onConfirm={onConfirm} />;
 }
 
 export default function UnboundSlotPicker({
@@ -72,13 +102,7 @@ export default function UnboundSlotPicker({
     return () => { cancelled = true; };
   }, [repoPathOrUrl, artifactHash, source, workflowName, chainKey]);
 
-  if (source.origin === 'contract-type') return (
-    <div className="card-milky p-4 grid gap-3">
-      <div className="font-medium">Resolve {slots[0]?.stepId && decodeUrlEncodingForDisplay(slots[0].stepId)} <span className="mono-data">{slots[0]?.path}</span></div>
-      <div className="text-sm text-muted">Enter the already deployed contract-type address on each chain.</div>
-      {slots.map((slot) => { const manualValue = manual[String(slot.chainId)] ?? ''; return <div key={slot.chainId} className="flex items-center gap-2"><input className="input mono-data flex-1" aria-label={`Manual address for chain ${slot.chainId}`} placeholder="0x…" value={manualValue} onChange={(event) => setManual((current) => ({ ...current, [String(slot.chainId)]: event.target.value }))} /><button type="button" className="btn btn-sm btn-secondary" disabled={!manualResolution(slot.stepId, slot.path, slot.chainId, manualValue)} onClick={() => { const resolution = manualResolution(slot.stepId, slot.path, slot.chainId, manualValue); if (resolution) onConfirm(resolution); }}>Use manual</button></div>; })}
-    </div>
-  );
+  if (source.origin === 'contract-type') return <ManualSlotInputs slots={slots} description="Enter the already deployed contract-type address on each chain." onConfirm={onConfirm} />;
 
   return (
     <div className="card-milky p-4 grid gap-4">

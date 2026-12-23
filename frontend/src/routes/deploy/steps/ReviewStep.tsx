@@ -34,6 +34,8 @@ import { reviewPredictedAddresses } from '../reviewPredictions';
 import { triggerToast } from '../../../store/middleware/toastListener';
 import InstallPluginDialog from '../../../components/plugins/InstallPluginDialog';
 import { selectWorkflowDocument } from '../../../store/features/workflows/workflowsSlice';
+import RawCallData from '../components/RawCallData';
+import Create2CallSummary, { CallValueLine } from '../components/Create2CallSummary';
 import { explorerAddressUrl } from '../../deployments/explorerLinks';
 import { getRepoName } from '../../../utils/repo';
 
@@ -90,7 +92,7 @@ export function workflowStepLabels(
   plan: {
     steps: Array<
       | { id: string; kind: 'deploy'; contractId: string }
-      | { id: string; kind: 'call'; signature?: string }
+      | { id: string; kind: 'call'; signature?: string; data?: string; create2?: { mode?: string } }
     >;
   },
   contracts: Array<{ id: string; contractName: string }>
@@ -103,7 +105,11 @@ export function workflowStepLabels(
             ?.contractName ?? decodeUrlEncodingForDisplay(step.id))
         : step.signature
           ? `Call ${step.signature}`
-          : `Call #${index + 1}`,
+          : step.data
+            ? `Raw call #${index + 1}`
+            : step.create2
+              ? `${step.create2.mode === 'create' ? 'Create' : 'Create2'} initcode #${index + 1}`
+              : `Call #${index + 1}`,
     ])
   );
 }
@@ -140,6 +146,13 @@ export default function ReviewStep({ plan }: ReviewStepProps) {
   const stepLabels = useMemo(
     () => workflowStepLabels(plan, draft.contracts),
     [draft.contracts, plan]
+  );
+  const rawCalls = useMemo(
+    () =>
+      plan.steps.flatMap((step) =>
+        step.kind === 'call' && (step.data || step.create2) ? [step] : []
+      ),
+    [plan]
   );
   const wrapperStepIds = useMemo(
     () => new Set(draft.steps.filter((step) => step.kind === 'deploy' && step.wraps).map((step) => step.id)),
@@ -349,6 +362,58 @@ export default function ReviewStep({ plan }: ReviewStepProps) {
           }
         />
       </label>
+      {rawCalls.length > 0 && (
+        <section className="card-milky p-4 grid gap-3">
+          <div>
+            <span className="eyebrow">Raw calldata</span>
+            <p className="text-sm text-muted mt-1">
+              These calls send the bytes below verbatim; initcode calls append
+              their ABI-encoded inputs. Check them before launching.
+            </p>
+          </div>
+          <div className="glass-list">
+            {rawCalls.map((step) => (
+              <div key={step.id} className="list-row grid gap-2 min-w-0">
+                <div className="flex flex-wrap gap-x-3 gap-y-1">
+                  <span className="font-medium">{stepLabels[step.id]}</span>
+                  {step.create2?.mode === 'create' ? (
+                    <span className="text-muted">
+                      contract creation (no to)
+                    </span>
+                  ) : (
+                    <>
+                      <span className="text-muted">to</span>
+                      <span className="mono-data break-all">
+                        {step.target.kind === 'address'
+                          ? step.target.address
+                          : step.target.kind === 'book'
+                            ? `book: ${decodeUrlEncodingForDisplay(step.target.name)}`
+                            : (stepLabels[step.target.stepId] ??
+                              decodeUrlEncodingForDisplay(step.target.stepId))}
+                      </span>
+                      {step.targetPerChain && (
+                        <span className="chip">per-chain target</span>
+                      )}
+                    </>
+                  )}
+                </div>
+                {step.create2 ? (
+                  <Create2CallSummary
+                    create2={step.create2}
+                    args={step.args}
+                    argsPerChain={step.argsPerChain}
+                    stepLabel={(id) => stepLabels[id] ?? decodeUrlEncodingForDisplay(id)}
+                    value={step.value}
+                    valuePerChain={step.valuePerChain}
+                  />
+                ) : (
+                  step.data && <><CallValueLine value={step.value} valuePerChain={step.valuePerChain} /><RawCallData data={step.data} /></>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
       {bookResolutions && Object.keys(bookResolutions).length > 0 && <div className="card-milky p-4 grid gap-3"><div><h3 className="font-semibold">Book addresses</h3><p className="text-sm text-muted">These addresses are frozen into the launch plan.</p></div><div className="overflow-x-auto"><table className="w-full text-sm"><thead className="text-left text-muted"><tr><th className="py-1 pr-3">Chain</th><th className="py-1 pr-3">Entry</th><th className="py-1 pr-3">Address</th><th className="py-1 pr-3">Source</th><th className="py-1">Book hash</th></tr></thead><tbody>{Object.entries(bookResolutions).flatMap(([chainId, items]) => items.map((item) => { const href = explorerAddressUrl(chains.find((chain) => chain.chainId === Number(chainId)), [], item.address); return <tr key={`${chainId}-${item.stepId}-${item.argPath}`}><td className="py-1 pr-3">{chainId}</td><td className="py-1 pr-3">{item.entry}</td><td className="py-1 pr-3 mono-data">{item.address}{href && <a href={href} target="_blank" rel="noreferrer" className="btn btn-sm btn-secondary-borderless ml-1" aria-label={`Open ${item.entry} on chain ${chainId} explorer`}><ExternalLink size={12} /></a>}</td><td className="py-1 pr-3">{item.source === 'repo' ? <span className="chip chip-info">from repo book{draft.workflowRef ? ` · ${getRepoName(draft.workflowRef.repoPathOrUrl)}` : ''}</span> : 'local'}</td><td className="py-1 mono-data">{item.bookHash.slice(0, 12)}</td></tr>; }))}</tbody></table></div></div>}
       {draft.workflowRef && (
         <section className="card-milky p-4 grid gap-3">

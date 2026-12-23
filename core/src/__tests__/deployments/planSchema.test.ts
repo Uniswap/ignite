@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DeploymentPlanSchema, FrozenInputSchema, PrepareStepRequestSchema, RunRecordSchema, RunSummarySchema, ValidateDeploymentRequestSchema, allowedActions } from '@ignite/api';
+import { CREATE2_PROXY_ADDRESS, DeploymentPlanSchema, FrozenInputSchema, MAX_RAW_CALL_DATA_BYTES, PrepareStepRequestSchema, RunRecordSchema, RunSummarySchema, ValidateDeploymentRequestSchema, allowedActions } from '@ignite/api';
 import { renderArtifact } from '../../deployments/artifact.js';
 import fs from 'node:fs';
 
@@ -22,6 +22,19 @@ describe('D5 plan wire schema', () => {
       { id: 'call', kind: 'call', target: { kind: 'step', stepId: 'deploy' }, signature: 'setOwner(address)', payable: false, args: { owner: { $ref: { kind: 'step', stepId: 'deploy' } } } },
     ] };
     expect(DeploymentPlanSchema.parse(d5)).toEqual(d5);
+  });
+  it('accepts raw call data and keeps it exclusive of ABI-encoded call fields', () => {
+    const base = { schemaVersion: 1, contracts: [contract], chains: [1], signers: {} };
+    const raw = { id: 'raw', kind: 'call', target: { kind: 'address', address }, data: `0x${'11'.repeat(32)}6000`, value: '1' };
+    const parse = (step: Record<string, unknown>) => DeploymentPlanSchema.safeParse({ ...base, steps: [{ id: 'deploy', kind: 'deploy', contractId: 'c' }, step] });
+    expect(parse(raw).success).toBe(true);
+    for (const [field, extra] of [['signature', 'ping()'], ['payable', false], ['args', {}], ['argsPerChain', { '1': {} }]] as const) {
+      const result = parse({ ...raw, [field]: extra });
+      expect(result.success).toBe(false);
+      expect(result.error?.issues.map((issue) => issue.message)).toContain(`data is mutually exclusive with ${field}`);
+    }
+    for (const data of ['0x', '0x6', '0xzz', '6000', `0x${'00'.repeat(MAX_RAW_CALL_DATA_BYTES + 1)}`]) expect(parse({ ...raw, data }).success).toBe(false);
+    expect(parse({ ...raw, data: `0x${'00'.repeat(MAX_RAW_CALL_DATA_BYTES)}` }).success).toBe(true);
   });
   it('makes prepare context server-authoritative and validates persisted unlinked bytecode containment', () => {
     expect(PrepareStepRequestSchema.parse({ contracts: [contract], steps: [{ id: 'deploy', kind: 'deploy', contractId: 'c', strategy: { kind: 'create2', salt } }], stepId: 'deploy', chainIds: [1] }).stepId).toBe('deploy');
@@ -191,6 +204,40 @@ describe('D5 record compatibility and D6 workflow widening', () => {
     }
   });
 
+  describe('create2 call steps', () => {
+    const base = { id: 'v2', kind: 'call' as const, target: { kind: 'address' as const, address: CREATE2_PROXY_ADDRESS }, create2: { salt: `0x${'00'.repeat(32)}`, initcode: '0x6000', inputs: [{ name: 'feeToSetter', type: 'address' }] }, args: { feeToSetter: '0x1111111111111111111111111111111111111111' } };
+    const contract = { id: 'c', repoPathOrUrl: '/repo', frameworkId: 'foundry', artifactPath: 'C.json', contractName: 'C', sourcePath: 'src/C.sol' };
+    const parse = (step: unknown) => DeploymentPlanSchema.safeParse({ schemaVersion: 1, contracts: [contract], steps: [step], chains: [1], signers: {} });
+
+    it('accepts a create2 call to the CREATE2 proxy', () => {
+      expect(parse(base).success).toBe(true);
+    });
+
+    it('rejects create2 alongside data or a signature', () => {
+      expect(parse({ ...base, data: '0x6000' }).success).toBe(false);
+      expect(parse({ ...base, signature: 'f()' }).success).toBe(false);
+    });
+
+    it('rejects a create2 call to any other target', () => {
+      expect(parse({ ...base, target: { kind: 'address', address: '0x2222222222222222222222222222222222222222' } }).success).toBe(false);
+      expect(parse({ ...base, target: { kind: 'step', stepId: 'x' } }).success).toBe(false);
+    });
+
+    it('accepts Solidity ABI input types and rejects typos at the input path', () => {
+      for (const type of ['address', 'bool', 'string', 'bytes', 'bytes32', 'uint', 'uint256', 'int8', 'address[]', 'uint256[2][]'])
+        expect(parse({ ...base, create2: { ...base.create2, inputs: [{ name: 'feeToSetter', type }] } }).success, type).toBe(true);
+      for (const type of ['adress', 'uint7', 'uint264', 'bytes0', 'bytes33', 'tuple', '(address)', 'address[0]', 'Address']) {
+        const result = parse({ ...base, create2: { ...base.create2, inputs: [{ name: 'feeToSetter', type }] } });
+        expect(result.success, type).toBe(false);
+        expect(result.error?.issues).toContainEqual(expect.objectContaining({ path: ['steps', 0, 'create2', 'inputs', 0, 'type'], message: `${type} is not a Solidity ABI type` }));
+      }
+    });
+
+    it('rejects args that are not create2 inputs', () => {
+      expect(parse({ ...base, args: { owner: '0x1111111111111111111111111111111111111111' } }).success).toBe(false);
+    });
+  });
+
   // An ownership handover only calls contracts that already exist.
   describe('calls-only plans', () => {
     const base = { schemaVersion: 1, contracts: [], chains: [1], signers: {} };
@@ -199,6 +246,13 @@ describe('D5 record compatibility and D6 workflow widening', () => {
       expect(DeploymentPlanSchema.safeParse({ ...base, steps: [
         { id: 'a', kind: 'call', target: { kind: 'book', name: 'v2-factory' }, signature: 'setFeeToSetter(address)', args: { arg0: owner } },
         { id: 'b', kind: 'call', target: { kind: 'address', address: owner }, signature: 'setOwner(address)', args: { arg0: owner } },
+      ] }).success).toBe(true);
+    });
+    it('accepts a raw initcode step and a call to the contract it creates, with no contracts', () => {
+      const proxy = '0x4e59b44847b379578588920cA78FbF26c0B4956C';
+      expect(DeploymentPlanSchema.safeParse({ ...base, steps: [
+        { id: 'factory', kind: 'call', target: { kind: 'address', address: proxy }, create2: { mode: 'create', initcode: '0x6000', inputs: [{ name: '_feeToSetter', type: 'address' }] }, args: { _feeToSetter: owner } },
+        { id: 'pair', kind: 'call', target: { kind: 'step', stepId: 'factory' }, signature: 'createPair(address,address)', args: { arg0: owner, arg1: proxy } },
       ] }).success).toBe(true);
     });
     it('still requires a contract when a call targets a step', () => {
