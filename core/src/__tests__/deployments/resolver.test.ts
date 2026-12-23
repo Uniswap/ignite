@@ -12,6 +12,8 @@ import {
   resolveStepValues,
   toConstructorArgs,
   dynamicDeterministicStepIds,
+  planWithSteps,
+  stepsWithDependencies,
   validateDependencies,
 } from '../../deployments/resolver.js';
 
@@ -217,5 +219,28 @@ describe('call-arg and per-chain dependency validation', () => {
       { id: 'consumer', kind: 'call' as const, target: { kind: 'address' as const, address }, signature: 'poke(address)', payable: false, args: { owner: { $ref: { kind: 'step' as const, stepId: 'hook' } } } },
       laterHook,
     ] })).toThrowError(/Call argument args.owner references later dynamic step/);
+  });
+});
+
+describe('stepsWithDependencies', () => {
+  it('keeps the given steps and every step they reach through pointers, per chain', () => {
+    const ref = (stepId: string) => ({ $ref: { kind: 'step' as const, stepId } });
+    const plan = {
+      schemaVersion: 1 as const,
+      contracts: [],
+      signers: {},
+      chains: [1, 10],
+      steps: [
+        { id: 'lib', kind: 'deploy' as const, contractId: 'lib' },
+        { id: 'base', kind: 'deploy' as const, contractId: 'base', libraries: { L: { kind: 'step' as const, stepId: 'lib' } } },
+        { id: 'only-on-10', kind: 'deploy' as const, contractId: 'x' },
+        { id: 'unrelated', kind: 'deploy' as const, contractId: 'u' },
+        { id: 'top', kind: 'deploy' as const, contractId: 't', args: { base: ref('base') }, argsPerChain: { '10': { base: ref('only-on-10') } } },
+        { id: 'call', kind: 'call' as const, target: { kind: 'step' as const, stepId: 'top' }, signature: 'poke()' },
+      ],
+    } as unknown as DeploymentPlan;
+    const kept = stepsWithDependencies(plan, ['call'], [1, 10]);
+    expect([...kept].sort()).toEqual(['base', 'call', 'lib', 'only-on-10', 'top']);
+    expect(planWithSteps(plan, stepsWithDependencies(plan, ['call'], [1])).steps.map((step) => step.id)).toEqual(['lib', 'base', 'top', 'call']);
   });
 });

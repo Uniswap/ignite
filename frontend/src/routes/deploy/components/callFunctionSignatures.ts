@@ -29,7 +29,8 @@ function matchingFunction(
 }
 
 export function callArgumentInputs(
-  targetKind: 'step' | 'address' | undefined,
+  // A book target parses its signature like an address target.
+  targetKind: 'step' | 'address' | 'book' | undefined,
   signature: string | undefined,
   targetAbi: AbiFunctionLike[] | undefined
 ): AbiInput[] {

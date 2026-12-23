@@ -8,6 +8,7 @@ import {
   clearDraft,
   removeContract,
   hydrateWorkflowDraft,
+  draftIsActive,
 } from '../../store/features/deployments/deployDraftSlice';
 import ConfirmDialog from '../../components/ConfirmDialog';
 import WizardStepper from './components/WizardStepper';
@@ -137,13 +138,19 @@ export default function DeployWizardPage() {
       ? selectWorkflowDocument(state, workflowRepo, workflowName)
       : undefined
   );
-  const draftActive = draft.contracts.length > 0;
+  const draftActive = draftIsActive(draft);
   const {
     entries: artifactEntries,
     artifacts,
     retry: retryArtifact,
   } = useDeploymentArtifacts(draft.contracts);
+  // A workflow of calls only has no contracts to load.
+  const callsOnlyWorkflow =
+    Boolean(draft.workflowRef) &&
+    draft.contracts.length === 0 &&
+    draft.steps.length > 0;
   const contractsValid =
+    callsOnlyWorkflow ||
     draft.contracts.length > 0 &&
     draft.contracts.every(
       (contract) => artifactEntries[contract.id]?.status === 'ready'
@@ -356,7 +363,12 @@ export default function DeployWizardPage() {
         <PromoteWorkflowDialog
           open={promoteOpen}
           onOpenChange={setPromoteOpen}
-          input={{ plan }}
+          input={{
+            plan,
+            ...(draft.workflowRef
+              ? { workflow: { repoPathOrUrl: draft.workflowRef.repoPathOrUrl, ...(draft.workflowRef.local ? { local: true as const } : {}) } }
+              : {}),
+          }}
           hooks={draft.workflowOutputs?.hooks ?? []}
           onPromoted={() => navigate('/workflows')}
         />

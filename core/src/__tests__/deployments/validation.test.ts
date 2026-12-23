@@ -276,6 +276,22 @@ describe('validatePlan', () => {
     expect(freezeInputs).toHaveBeenCalledOnce();
   });
 
+  it('does not let launch validation join an in-flight review book snapshot', async () => {
+    let releaseReview!: () => void; const reviewMayFinish = new Promise<void>((resolve) => { releaseReview = resolve; });
+    let firstCapture = true; let currentHash = 'a'.repeat(64);
+    const resolveBookPointers = vi.fn(async (candidate: DeploymentPlan) => ({ plan: candidate, bookHashes: { local: currentHash } }));
+    const captureBundles = vi.fn(async () => { if (firstCapture) { firstCapture = false; await reviewMayFinish; } return { token: { bundleHash: HASH } }; });
+    const d = deps({ resolveBookPointers, captureBundles });
+    const review = validatePlan(plan(), { '1': 'rpc-1' }, d);
+    while (resolveBookPointers.mock.calls.length === 0) await Promise.resolve();
+    currentHash = 'c'.repeat(64);
+    const launch = await validatePlan(plan(), { '1': 'rpc-1' }, { ...d, launch: true });
+    expect(launch.bookHashes).toEqual({ local: 'c'.repeat(64) });
+    expect(resolveBookPointers).toHaveBeenCalledTimes(2);
+    releaseReview();
+    await expect(review).resolves.toMatchObject({ bookHashes: { local: 'a'.repeat(64) } });
+  });
+
   it('freezes contract types once and passes that exact snapshot into input freezing', async () => {
     const snapshot = {};
     const freezeContractTypes = vi.fn(async () => snapshot);
@@ -738,5 +754,56 @@ describe('storageSlotChanges', () => {
     expect(makeForkRunner).toHaveBeenCalledWith(expect.objectContaining({ forkBlockNumber: 123 }));
     expect(getTransactionCount).toHaveBeenCalledWith(expect.objectContaining({ blockNumber: 123n }));
     expect(trace).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ stepId: 'deploy-token' })]), 'deploy-token');
+  });
+
+  // The storage trace took the draft plan as is, so a book call target failed
+  // with BOOK_TARGET_UNRESOLVED and a handover review never loaded its storage.
+  it('resolves book pointers with the workflow binding before building the schedule', async () => {
+    const target = '0x00000000000000000000000000000000000000aa' as const;
+    const trace = vi.fn(async () => ({ storage: {} }));
+    const draft = plan();
+    draft.steps.push({ id: 'pause', kind: 'call', target: { kind: 'book', name: 'safe' }, signature: 'pause()' });
+    const binding = { repoPathOrUrl: '/repo' };
+    const resolveBookPointers = vi.fn(async (candidate: DeploymentPlan) => {
+      const resolved = globalThis.structuredClone(candidate);
+      const call = resolved.steps.find((step) => step.id === 'pause')!;
+      if (call.kind === 'call') call.target = { kind: 'address', address: target };
+      return { plan: resolved };
+    });
+    await expect(storageSlotChanges(draft, { '1': 'rpc-1' }, 1, 'pause', undefined, {
+      profileId: 'p1',
+      bookBinding: binding,
+      resolveBookPointers,
+      freezeContractTypes: vi.fn(async () => ({})),
+      freezeInputs: vi.fn(async () => frozen),
+      resolveRpcEndpoint: vi.fn(async () => ({ id: 'rpc-1', url: 'https://rpc.example/secret' })),
+      listAccounts: vi.fn(async () => [{ pluginId: 'key', name: 'Key', state: 'ok', accounts: [{ id: 'account', address: ADDRESS }] }]),
+      createClient: vi.fn(() => ({ estimateGas: async () => 0n, getBalance: async () => 0n, estimateFeesPerGas: async () => ({}), getTransactionCount: async () => 0, getCode: async () => '0x' as `0x${string}` })),
+      deploymentTypes: { prepare: vi.fn(), list: vi.fn(), validate: vi.fn() },
+      makeForkRunner: vi.fn(async () => ({ run: vi.fn(), storageSlotChanges: trace })),
+    } as never)).resolves.toEqual({ storage: {} });
+    expect(resolveBookPointers).toHaveBeenCalledWith(draft, frozen, 'p1', binding);
+    expect(trace).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ stepId: 'pause', to: target })]), 'pause');
+  });
+
+  // The replay sends the steps up to the traced one; a later step naming an
+  // unresolved book entry is not part of it and must not block the trace.
+  it('resolves book pointers only for the steps the replay sends', async () => {
+    const trace = vi.fn(async () => ({ storage: {} }));
+    const draft = plan();
+    draft.steps.push({ id: 'later', kind: 'call', target: { kind: 'book', name: 'missing' }, signature: 'pause()' });
+    const resolveBookPointers = vi.fn(async (candidate: DeploymentPlan) => ({ plan: candidate }));
+    await expect(storageSlotChanges(draft, { '1': 'rpc-1' }, 1, 'deploy-token', undefined, {
+      profileId: 'p1',
+      resolveBookPointers,
+      freezeContractTypes: vi.fn(async () => ({})),
+      freezeInputs: vi.fn(async () => frozen),
+      resolveRpcEndpoint: vi.fn(async () => ({ id: 'rpc-1', url: 'https://rpc.example/secret' })),
+      listAccounts: vi.fn(async () => [{ pluginId: 'key', name: 'Key', state: 'ok', accounts: [{ id: 'account', address: ADDRESS }] }]),
+      createClient: vi.fn(() => ({ estimateGas: async () => 0n, getBalance: async () => 0n, estimateFeesPerGas: async () => ({}), getTransactionCount: async () => 0, getCode: async () => '0x' as `0x${string}` })),
+      deploymentTypes: { prepare: vi.fn(), list: vi.fn(), validate: vi.fn() },
+      makeForkRunner: vi.fn(async () => ({ run: vi.fn(), storageSlotChanges: trace })),
+    } as never)).resolves.toEqual({ storage: {} });
+    expect(resolveBookPointers.mock.calls[0]![0].steps.map((step) => step.id)).toEqual(['deploy-token']);
   });
 });

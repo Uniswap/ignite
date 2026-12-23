@@ -7,6 +7,7 @@ import {
   predictCreate2Address,
 } from '../../deployments/create2.js';
 import type { Hex } from '@ignite/api';
+import { resolveBookPointers as realResolveBookPointers } from '../../addressBook/BookResolver.js';
 
 function reply() {
   const value = {
@@ -105,6 +106,86 @@ describe('deployment route handlers', () => {
         },
       },
     });
+  });
+
+  // prepareDeploymentStep took the draft as is, so a $book constructor
+  // argument failed with ARG_TYPE_MISMATCH where a literal worked.
+  it('resolves book pointers with the workflow binding before preparing', async () => {
+    const owner = '0x00000000000000000000000000000000000000aa' as const;
+    const withOwner = { c: { ...frozen.c, abi: [{ type: 'constructor', inputs: [{ name: 'owner', type: 'address' }] }] } };
+    const resolveBookPointers = vi.fn(async (candidate: { steps: Array<{ args?: Record<string, unknown> }> }) => {
+      const resolved = globalThis.structuredClone(candidate);
+      resolved.steps[0]!.args = { owner };
+      return { plan: resolved };
+    });
+    const handlers = createDeploymentHandlers({
+      engine: { launch: vi.fn(), resolveLane: vi.fn(), resume: vi.fn(), abort: vi.fn() } as never,
+      getProfileManager: async () => ({ getCurrentProfile: () => 'one' }),
+      freezeInputs: vi.fn(async () => withOwner as never),
+      resolveBookPointers: resolveBookPointers as never,
+    });
+    const salt = `0x${'11'.repeat(32)}` as Hex;
+    const body = { ...prepareBody({ kind: 'create2', salt }), workflow: { repoPathOrUrl: '/repo' } };
+    body.steps[0] = { ...body.steps[0]!, args: { owner: { $book: { name: 'gov' } } } } as never;
+    const res = reply();
+    await handlers.prepareDeploymentStep(request(body) as never, res);
+    expect(res.statusCode).toBe(200);
+    expect(resolveBookPointers).toHaveBeenCalledWith(expect.objectContaining({ chains: [1] }), withOwner, 'one', { repoPathOrUrl: '/repo' });
+    const literal = await createDeploymentHandlers({
+      engine: { launch: vi.fn(), resolveLane: vi.fn(), resume: vi.fn(), abort: vi.fn() } as never,
+      getProfileManager: async () => ({ getCurrentProfile: () => 'one' }),
+      freezeInputs: vi.fn(async () => withOwner as never),
+    });
+    const literalRes = reply();
+    const literalBody = prepareBody({ kind: 'create2', salt });
+    literalBody.steps[0] = { ...literalBody.steps[0]!, args: { owner } } as never;
+    await literal.prepareDeploymentStep(request(literalBody) as never, literalRes);
+    expect(res.body).toEqual(literalRes.body);
+  });
+
+  // Resolving the whole draft made a literal-only step fail whenever another
+  // step named an unresolved book entry. Only the prepared step and the steps
+  // it points at are resolved.
+  it('resolves book pointers only for the prepared step and its dependencies', async () => {
+    const owner = '0x00000000000000000000000000000000000000aa' as const;
+    const withOwner = { c: { ...frozen.c, abi: [{ type: 'constructor', inputs: [{ name: 'owner', type: 'address' }] }] } };
+    const books = {
+      contextual: async () => ({
+        source: 'repo' as const,
+        sourceKey: 'repo:/repo',
+        bookHash: 'b'.repeat(64),
+        file: { schemaVersion: 1 as const, entries: [{ name: 'gov', address: owner }] },
+      }),
+    };
+    const resolveBookPointers = vi.fn(((candidate, frozenInputs, profile, workflow) =>
+      realResolveBookPointers(candidate, frozenInputs, profile, workflow, { books })) as typeof realResolveBookPointers);
+    const handlers = createDeploymentHandlers({
+      engine: { launch: vi.fn(), resolveLane: vi.fn(), resume: vi.fn(), abort: vi.fn() } as never,
+      getProfileManager: async () => ({ getCurrentProfile: () => 'one' }),
+      freezeInputs: vi.fn(async () => withOwner as never),
+      resolveBookPointers,
+    });
+    const salt = `0x${'11'.repeat(32)}` as Hex;
+    const create2 = { kind: 'create2', salt };
+    const steps = [
+      { id: 'unrelated', kind: 'deploy', contractId: 'c', strategy: create2, args: { owner: { $book: { name: 'missing' } } } },
+      { id: 'literal', kind: 'deploy', contractId: 'c', strategy: create2, args: { owner } },
+      { id: 'dependent', kind: 'deploy', contractId: 'c', strategy: create2, args: { owner: { $ref: { kind: 'step', stepId: 'unrelated' } } } },
+    ];
+    const body = (stepId: string) => ({ contracts: plan.contracts, steps, stepId, chainIds: [1], workflow: { repoPathOrUrl: '/repo' } });
+
+    const literal = reply();
+    await handlers.prepareDeploymentStep(request(body('literal')) as never, literal);
+    expect(literal.statusCode).toBe(200);
+    expect(resolveBookPointers.mock.calls[0]![0].steps.map((step) => step.id)).toEqual(['literal']);
+
+    // A step that points at the unresolved entry, even through another step,
+    // still reports it.
+    const dependent = reply();
+    await handlers.prepareDeploymentStep(request(body('dependent')) as never, dependent);
+    expect(dependent.statusCode).toBe(400);
+    expect(dependent.body).toMatchObject({ code: 'BOOK_ENTRY_UNRESOLVED' });
+    expect(resolveBookPointers.mock.calls[1]![0].steps.map((step) => step.id)).toEqual(['unrelated', 'dependent']);
   });
 
   it('prepares a create3 preview from the submitted signer', async () => {

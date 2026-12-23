@@ -93,6 +93,9 @@ export function resolveStepValues(step: Step, chainId: number, resolveRef: (step
   const result: { args: ArgValues; target?: Hex; libraries?: Record<string, Hex>; pointers: Record<string, Hex> } = { args, pointers };
   if (step.kind === 'call') {
     const target = mergeCallTarget(step, chainId);
+    // Book targets are frozen to address targets during validation; one
+    // reaching execution means resolution was skipped.
+    if (target.kind === 'book') throw new IgniteError(`Call target ${step.id} still names address book entry ${target.name}`, 'BOOK_TARGET_UNRESOLVED', { stepId: step.id, entry: target.name });
     result.target = target.kind === 'address' ? target.address : resolve(target.stepId, 'target');
   } else {
     const libraries: Record<string, Hex> = {};
@@ -198,6 +201,31 @@ export function callAbiItem(step: CallStep, chainId: number, frozenAbi?: unknown
   try { item = parseAbiItem(`function ${step.signature}`) as AbiFunction; }
   catch { throw new IgniteError(`Call signature ${step.signature} is invalid`, 'SIGNATURE_NOT_IN_ABI'); }
   return item;
+}
+
+/**
+ * The given steps plus every step they reach through $ref pointers, step call
+ * targets and library bindings, on any of the given chains. Callers that act
+ * on part of a draft resolve only this subset, so an unrelated step's missing
+ * input cannot fail them.
+ */
+export function stepsWithDependencies(plan: DeploymentPlan, stepIds: Iterable<string>, chainIds: readonly number[]): Set<string> {
+  const byId = new Map(plan.steps.map((step) => [step.id, step]));
+  const kept = new Set<string>();
+  const pending = [...stepIds];
+  while (pending.length) {
+    const id = pending.pop()!;
+    const step = byId.get(id);
+    if (!step || kept.has(id)) continue;
+    kept.add(id);
+    for (const chainId of chainIds) for (const ref of collectRefs(step, chainId)) if (!kept.has(ref.stepId)) pending.push(ref.stepId);
+  }
+  return kept;
+}
+
+/** The plan restricted to the kept steps, in their original order. */
+export function planWithSteps<T extends { steps: Array<{ id: string }> }>(plan: T, kept: ReadonlySet<string>): T {
+  return { ...plan, steps: plan.steps.filter((step) => kept.has(step.id)) };
 }
 
 export function validateDependencies(plan: DeploymentPlan): void {

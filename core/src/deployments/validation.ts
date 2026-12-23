@@ -22,7 +22,9 @@ import type {
   Hex32,
   WorkflowDocument,
   WorkflowRunBinding,
+  BookResolutions,
   StorageSlotChangesData,
+  BookBinding,
 } from '@ignite/api';
 import { CREATE2_PROXY_ADDRESS, CREATE2_PROXY_RUNTIME_HASH, CREATEX_ADDRESS, CREATEX_RUNTIME_HASH } from '@ignite/api';
 import { ArtifactFreezeService } from './ArtifactFreezeService.js';
@@ -31,12 +33,14 @@ import {
   mergeArgs,
   mergeGas,
   missingArgKeys,
+  planWithSteps,
   resolveStepValues,
   resolveSigner,
   toConstructorArgs,
   validateDependencies,
   callAbiItem,
   callTargetAbi,
+  stepsWithDependencies,
 } from './resolver.js';
 import { ackIsFresh, buildChainPredictions, buildInitcode, buildRuntimeCode, buildSchedule, hasPredicted, type ChainPredictions } from './schedule.js';
 import {
@@ -62,6 +66,7 @@ import {
   type PermissionGrant,
 } from '../plugins/trust/TrustManager.js';
 import { PluginType, type PluginMetadata } from '@ignite/plugin-types/types';
+import { resolveBookPointers } from '../addressBook/BookResolver.js';
 
 type Endpoint = { id: string; label?: string; url: string; stored?: boolean };
 
@@ -115,6 +120,7 @@ const validationFlights = new Map<
 
 export interface ValidationDeps {
   profileId?: string;
+  launch?: boolean;
   freezeInputs: (
     profileId: string,
     contracts: ContractSource[],
@@ -164,6 +170,7 @@ export interface ValidationDeps {
   }) => Promise<ForkRunner | undefined>;
   workflow?: { document: WorkflowDocument; binding: WorkflowRunBinding };
   resolveHookStatus: (pluginId: string) => Promise<'ready' | 'missing' | 'untrusted'>;
+  resolveBookPointers: typeof resolveBookPointers;
 }
 
 export async function validatePlan(
@@ -180,7 +187,13 @@ export async function validatePlan(
     string,
     Record<string, { predictedAddress: Hex; initcodeHash: Hex32; salt: Hex32 }>
   >;
+  resolvedPlan?: DeploymentPlan;
+  bookResolutions?: BookResolutions;
+  bookHashes?: Record<string, string>;
 }> {
+  // Launch must take a fresh address-book snapshot. Joining a review flight
+  // could reuse a resolution that was read before the launch request began.
+  if (overrides?.launch) return validatePlanOnce(plan, rpcSelection, overrides);
   // Only byte-identical validation requests may share work: sharing a
   // profile alone can otherwise return a Review result for a different draft.
   const profileId = overrides?.profileId ?? 'default';
@@ -221,6 +234,9 @@ async function validatePlanOnce(
     string,
     Record<string, { predictedAddress: Hex; initcodeHash: Hex32; salt: Hex32 }>
   >;
+  resolvedPlan?: DeploymentPlan;
+  bookResolutions?: BookResolutions;
+  bookHashes?: Record<string, string>;
 }> {
   const defaults = defaultDeps();
   const deps: ValidationDeps = { ...defaults, ...overrides };
@@ -240,6 +256,21 @@ async function validatePlanOnce(
     ));
   } catch (error) {
     freezeError = error;
+  }
+
+  let resolvedPlan = plan;
+  let bookResolutions: BookResolutions | undefined;
+  let bookHashes: Record<string, string> | undefined;
+  if (!freezeError) {
+    const resolved = await deps.resolveBookPointers(
+      plan,
+      frozen,
+      deps.profileId ?? 'default',
+      deps.workflow?.binding,
+    );
+    resolvedPlan = resolved.plan;
+    bookResolutions = resolved.bookResolutions;
+    bookHashes = resolved.bookHashes;
   }
 
   // Bundle capture intentionally happens after the all-or-nothing artifact
@@ -274,16 +305,16 @@ async function validatePlanOnce(
     Record<string, { predictedAddress: Hex; initcodeHash: Hex32; salt: Hex32 }>
   > = {};
   const run = deps.workflow ? await validateWorkflowRun(deps.workflow.binding, deps.resolveHookStatus) : undefined;
-  for (const chainId of plan.chains) {
+  for (const chainId of resolvedPlan.chains) {
     const key = String(chainId);
     const endpointId = rpcSelection[key];
     const endpoint = endpointId
       ? await deps.resolveRpcEndpoint(chainId, endpointId)
       : undefined;
     const rpc = await validateRpc(chainId, endpoint, deps, bindings);
-    const inputs = validateFrozenInputs(plan, frozen, freezeError, deps.workflow);
+    const inputs = validateFrozenInputs(resolvedPlan, frozen, freezeError, deps.workflow);
     const signerResults = validateSigners(
-      plan,
+      resolvedPlan,
       chainId,
       accountsSnapshot,
       accountsError
@@ -292,16 +323,16 @@ async function validatePlanOnce(
     let snapshotError: unknown;
     if (!freezeError) {
       try {
-        snapshot = await buildChainPredictions(plan, frozen, chainId, {
+        snapshot = await buildChainPredictions(resolvedPlan, frozen, chainId, {
           client: endpoint?.url ? deps.createClient(endpoint.url) : undefined,
           signers: signerResults.signers,
           deploymentTypes: deps.deploymentTypes,
         });
       } catch (error) { snapshotError = error; }
     }
-    const rawArgs = validateArgs(plan, chainId, frozen, freezeError, snapshot, snapshotError);
+    const rawArgs = validateArgs(resolvedPlan, chainId, frozen, freezeError, snapshot, snapshotError);
     const create2 = await validateCreate2(
-      plan,
+      resolvedPlan,
       chainId,
       frozen,
       endpoint?.url,
@@ -312,7 +343,7 @@ async function validatePlanOnce(
     );
     if (create2.predicted) predicted[key] = create2.predicted;
     const simulation = await validateSimulation(
-      plan,
+      resolvedPlan,
       chainId,
       frozen,
       endpoint?.url,
@@ -323,13 +354,13 @@ async function validatePlanOnce(
       contractTypes
     );
     const contractTypeItems = freezeError ? [] : [
-      ...contractTypeStaticItems(plan, frozen, contractTypes, chainId, contractTypeOrigins),
-      ...probeValidationItems(plan, contractTypes, simulation.outcome),
-      ...estimateWrapperItems(plan, chainId, (simulation.item.details as { tier?: 'simulateV1' | 'fork' | 'estimate' } | undefined)?.tier),
+      ...contractTypeStaticItems(resolvedPlan, frozen, contractTypes, chainId, contractTypeOrigins),
+      ...probeValidationItems(resolvedPlan, contractTypes, simulation.outcome),
+      ...estimateWrapperItems(resolvedPlan, chainId, (simulation.item.details as { tier?: 'simulateV1' | 'fork' | 'estimate' } | undefined)?.tier),
     ];
     const args = combineContractTypeItems(rawArgs, contractTypeItems);
     const balance = await validateBalance(
-      plan,
+      resolvedPlan,
       chainId,
       endpoint?.url,
       signerResults.signers,
@@ -339,7 +370,7 @@ async function validatePlanOnce(
       snapshot
     );
     const verification = await validateVerification(
-      plan,
+      resolvedPlan,
       chainId,
       frozen,
       freezeError,
@@ -368,6 +399,9 @@ async function validatePlanOnce(
     rpcBindings: bindings,
     explorerTargets,
     predicted,
+    resolvedPlan,
+    ...(bookResolutions ? { bookResolutions } : {}),
+    ...(bookHashes ? { bookHashes } : {}),
   };
 }
 
@@ -420,6 +454,7 @@ function defaultDeps(): ValidationDeps {
       (await registry.getPluginConfig(pluginId)).origin,
     deploymentTypes: DeploymentTypeService.getInstance(),
     makeForkRunner,
+    resolveBookPointers,
     resolveHookStatus: async (pluginId) => {
       let config;
       try { config = await registry.getPluginConfig(pluginId); }
@@ -434,13 +469,14 @@ function defaultDeps(): ValidationDeps {
 // review simulation. Rebuilding the same frozen inputs, signer map, nonce
 // snapshot, and schedule keeps the requested transaction deterministic.
 export async function storageSlotChanges(
-  plan: DeploymentPlan,
+  draftPlan: DeploymentPlan,
   rpcSelection: RpcSelection,
   chainId: number,
   stepId: string,
   baseBlock?: number,
-  overrides?: Partial<ValidationDeps>,
+  overrides?: Partial<ValidationDeps> & { bookBinding?: BookBinding },
 ): Promise<StorageSlotChangesData> {
+  let plan = draftPlan;
   if (!plan.chains.includes(chainId)) throw new Error(`Chain ${chainId} is not in this plan`);
   if (!plan.steps.some((step) => step.id === stepId)) throw new Error(`Step ${stepId} is not in this plan`);
   const deps: ValidationDeps = { ...defaultDeps(), ...overrides };
@@ -449,6 +485,14 @@ export async function storageSlotChanges(
   if (!endpoint?.url) throw new Error(`No RPC endpoint is selected for chain ${chainId}`);
   const contractTypes = await deps.freezeContractTypes(plan.contracts);
   const frozen = await deps.freezeInputs(deps.profileId ?? 'default', plan.contracts, contractTypes);
+  // Same resolution as validation: a draft's $book pointers and book call
+  // targets resolve against the bound workflow's book before scheduling. The
+  // replay sends every step up to the traced one, so those steps and what
+  // they point at are resolved; later, unrelated steps are left out so their
+  // unresolved entries cannot block the trace.
+  const targetIndex = plan.steps.findIndex((step) => step.id === stepId);
+  plan = planWithSteps(plan, stepsWithDependencies(plan, plan.steps.slice(0, targetIndex + 1).map((step) => step.id), [chainId]));
+  plan = (await deps.resolveBookPointers(plan, frozen, deps.profileId ?? 'default', overrides?.bookBinding)).plan;
   const signerResults = validateSigners(plan, chainId, await deps.listAccounts(), undefined);
   if (!signerResults.item.ok) throw new Error(signerResults.item.message);
   const client = deps.createClient(endpoint.url);

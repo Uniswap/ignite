@@ -109,6 +109,9 @@ export interface DeployStep {
 }
 
 export interface ValueRef { $ref: { kind: 'step'; stepId: string } }
+export interface BookPointer { $book: { name: string } }
+export interface BookResolution { stepId: string; argPath: string; entry: string; address: Hex; source: 'local' | 'repo'; bookHash: string }
+export type BookResolutions = Record<string, BookResolution[]>;
 export interface EncodedCallValue { $encode: { contractId: string; fn: string; args?: ArgValues } }
 export interface WrapsRef { stepId: string; contractTypePluginId: string }
 export type LibraryBinding = { kind: 'address'; address: Hex } | { kind: 'step'; stepId: string };
@@ -118,7 +121,9 @@ export type DeployStrategy =
   | { kind: 'create2'; salt: Hex32; saltPerChain?: Record<string, Hex32>; acknowledgeDeployed?: AckMap }
   | { kind: 'create3'; salt: Hex32; saltPerChain?: Record<string, Hex32>; acknowledgeDeployed?: AckMap }
   | { kind: 'plugin'; pluginId: string; params?: Record<string, unknown>; salt?: Hex32; saltPerChain?: Record<string, Hex32>; prepared?: Record<string, { initcodeHash: Hex32; predictedAddress: Hex }>; acknowledgeDeployed?: AckMap };
-export type CallTarget = { kind: 'step'; stepId: string } | { kind: 'address'; address: Hex };
+// A `book` target names an address book entry. It exists only before
+// validation: book resolution replaces it with a per-chain `address` target.
+export type CallTarget = { kind: 'step'; stepId: string } | { kind: 'address'; address: Hex } | { kind: 'book'; name: string };
 export interface CallStep {
   id: string; kind: 'call'; target: CallTarget; targetPerChain?: Record<string, CallTarget>;
   signature?: string; payable?: boolean; args?: ArgValues; argsPerChain?: Record<string, Partial<ArgValues>>;
@@ -147,6 +152,7 @@ export const ValueRefSchema = z.object({ $ref: z.object({ kind: z.literal('step'
 export function isValueRef(value: unknown): value is ValueRef {
   return ValueRefSchema.safeParse(value).success;
 }
+export const BookPointerSchema = z.object({ $book: z.object({ name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/) }).strict() }).strict() satisfies z.ZodType<BookPointer>;
 
 export const ArgValuesSchema = z.record(z.string(), z.unknown());
 // Wire-level shape guard only (nested parens/brackets allowed for tuple and
@@ -232,6 +238,7 @@ export const DeployStrategySchema = z.discriminatedUnion('kind', [
 export const CallTargetSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('step'), stepId: z.string().min(1) }),
   z.object({ kind: z.literal('address'), address: AddressSchema }),
+  z.object({ kind: z.literal('book'), name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/) }).strict(),
 ]) satisfies z.ZodType<CallTarget>;
 
 export const DeployStepSchema = z.object({
@@ -279,7 +286,10 @@ export const DeploymentPlanSchema = createRequestSchema<DeploymentPlan>(
     chains: z.array(z.number().int().positive()),
     signers: SignerCascadeSchema,
   }).superRefine((plan, ctx) => {
-    if (plan.contracts.length === 0) ctx.addIssue({ code: 'custom', message: 'at least one contract is required', path: ['contracts'] });
+    // A plan of calls to existing addresses or address book entries (an
+    // ownership handover) needs no contract; anything that deploys does.
+    const callsOnly = plan.steps.length > 0 && plan.steps.every((step) => step.kind === 'call' && step.target.kind !== 'step' && Object.values(step.targetPerChain ?? {}).every((target) => target.kind !== 'step'));
+    if (plan.contracts.length === 0 && !callsOnly) ctx.addIssue({ code: 'custom', message: 'at least one contract is required', path: ['contracts'] });
     if (plan.steps.length === 0) ctx.addIssue({ code: 'custom', message: 'at least one step is required', path: ['steps'] });
     if (plan.chains.length === 0) ctx.addIssue({ code: 'custom', message: 'at least one chain is required', path: ['chains'] });
     const duplicate = (values: string[]) => values.find((value, index) => values.indexOf(value) !== index);
@@ -293,6 +303,16 @@ export const DeploymentPlanSchema = createRequestSchema<DeploymentPlan>(
       if (isValueRef(value)) { checkDeployId(value.$ref.stepId, path); return; }
       if (Array.isArray(value)) value.forEach((entry, index) => visitRefs(entry, [...path, index]));
       else if (value && typeof value === 'object') Object.entries(value as Record<string, unknown>).forEach(([key, entry]) => visitRefs(entry, [...path, key]));
+    };
+    const visitBooks = (value: unknown, path: (string | number)[], allowed: boolean): void => {
+      if (value && typeof value === 'object' && !Array.isArray(value) && '$book' in (value as Record<string, unknown>)) {
+        if (!allowed) { ctx.addIssue({ code: 'custom', message: '$book is only valid inside step args', path }); return; }
+        if (!BookPointerSchema.safeParse(value).success)
+          ctx.addIssue({ code: 'custom', message: '$book value is malformed', path });
+        return;
+      }
+      if (Array.isArray(value)) value.forEach((entry, childIndex) => visitBooks(entry, [...path, childIndex], allowed));
+      else if (value && typeof value === 'object') Object.entries(value as Record<string, unknown>).forEach(([key, entry]) => visitBooks(entry, [...path, key], allowed));
     };
     // Fail-closed: anything carrying an `$encode` key must fully parse, so a
     // malformed marker cannot slip through as an ordinary object.
@@ -318,6 +338,8 @@ export const DeploymentPlanSchema = createRequestSchema<DeploymentPlan>(
         // synthesis spec knows the `_data` position) and lives in core
         // validation, not here.
         visitRefs(step.args, ['steps', index, 'args']); visitRefs(step.argsPerChain, ['steps', index, 'argsPerChain']);
+        visitBooks(step.args, ['steps', index, 'args'], true); visitBooks(step.argsPerChain, ['steps', index, 'argsPerChain'], true);
+        visitBooks(step.libraries, ['steps', index, 'libraries'], false); visitBooks(step.librariesPerChain, ['steps', index, 'librariesPerChain'], false);
         visitEncodes(step.args, ['steps', index, 'args'], true); visitEncodes(step.argsPerChain, ['steps', index, 'argsPerChain'], true);
         if (step.strategy?.kind === 'plugin') visitEncodes(step.strategy.params, ['steps', index, 'strategy', 'params'], false);
         Object.entries(step.libraries ?? {}).forEach(([key, binding]) => { if (binding.kind === 'step') checkDeployId(binding.stepId, ['steps', index, 'libraries', key]); });
@@ -326,6 +348,8 @@ export const DeploymentPlanSchema = createRequestSchema<DeploymentPlan>(
         if (step.target.kind === 'step') checkDeployId(step.target.stepId, ['steps', index, 'target']);
         Object.entries(step.targetPerChain ?? {}).forEach(([chainId, target]) => { if (target.kind === 'step') checkDeployId(target.stepId, ['steps', index, 'targetPerChain', chainId]); });
         visitRefs(step.args, ['steps', index, 'args']); visitRefs(step.argsPerChain, ['steps', index, 'argsPerChain']);
+        visitBooks(step.args, ['steps', index, 'args'], true); visitBooks(step.argsPerChain, ['steps', index, 'argsPerChain'], true);
+        visitBooks(step.target, ['steps', index, 'target'], false); visitBooks(step.targetPerChain, ['steps', index, 'targetPerChain'], false);
         visitEncodes(step.args, ['steps', index, 'args'], true); visitEncodes(step.argsPerChain, ['steps', index, 'argsPerChain'], true);
       }
     });
@@ -491,6 +515,15 @@ export interface StorageSlotChangesRequest {
   // The review simulation's chain snapshot. Omit to retain the prior
   // latest-block behavior for older clients.
   baseBlock?: number;
+  // The workflow the draft is bound to, so $book pointers and book targets
+  // resolve against its repo book instead of the profile-local one.
+  workflow?: BookBinding;
+}
+
+/** Which address book a draft's pointers resolve against. */
+export interface BookBinding {
+  repoPathOrUrl: string;
+  local?: true;
 }
 
 export interface StorageSlotChangesData {
@@ -651,6 +684,11 @@ export interface RunRecord {
   status: RunStatus;
   simulationTiers?: Record<string, 'simulateV1' | 'fork' | 'estimate'>;
   workflow?: WorkflowRunBinding;
+  bookResolutions?: BookResolutions;
+  /** The plan as submitted, with its $book pointers and book call targets,
+   * kept when validation resolved any of them. `plan` holds the resolved
+   * literals the run executes; promotion rebuilds pointers from this one. */
+  bookPlan?: DeploymentPlan;
   hookRuns?: Record<string, HookRunRecord>;
   repoArtifact?: RepoArtifactOutcome;
 }
@@ -812,6 +850,10 @@ export const WorkflowRunRequestSchema = z.object({
   resolutions: z.array(ExternalResolutionSchema).max(4096).optional(),
   acknowledgeArtifactDrift: ArtifactDriftAcknowledgementsSchema.optional(),
 }) satisfies z.ZodType<WorkflowRunRequest>;
+export const BookBindingSchema = z.object({
+  repoPathOrUrl: z.string().min(1),
+  local: z.literal(true).optional(),
+}).strict() satisfies z.ZodType<BookBinding>;
 export const WorkflowRunBindingSchema = WorkflowRunRequestSchema.extend({
   docHash: z.string().regex(SHA256_HEX),
 }) satisfies z.ZodType<WorkflowRunBinding>;
@@ -919,6 +961,8 @@ export const RunRecordSchema = z.object({
   status: RunStatusSchema,
   simulationTiers: z.record(ChainIdKeySchema, z.enum(['simulateV1', 'fork', 'estimate'])).optional(),
   workflow: WorkflowRunBindingSchema.optional(),
+  bookResolutions: z.record(ChainIdKeySchema, z.array(z.object({ stepId: z.string().min(1), argPath: z.string().min(1), entry: z.string().min(1), address: AddressSchema, source: z.enum(['local', 'repo']), bookHash: z.string().regex(SHA256_HEX) }).strict())).optional(),
+  bookPlan: DeploymentPlanSchema.optional(),
   hookRuns: z.record(z.string().min(1), HookRunRecordSchema).optional(),
   repoArtifact: RepoArtifactOutcomeSchema.optional(),
 }) satisfies z.ZodType<RunRecord>;
@@ -1117,14 +1161,16 @@ export interface ValidateDeploymentData {
   chains: Record<string, ChainChecklist>;
   run?: ValidationReport['run'];
   frozenCandidates?: FrozenInputs;
+  bookResolutions?: BookResolutions;
+  bookHashes?: Record<string, string>;
 }
 
 // Server-authoritative preview: the client supplies draft plan context, never
 // resolved addresses. Batch B2 supplies the handler and spreads this route.
-export interface PrepareStepRequest { contracts: ContractSource[]; steps: Step[]; stepId: string; chainIds: number[]; signers?: SignerCascade; }
+export interface PrepareStepRequest { contracts: ContractSource[]; steps: Step[]; stepId: string; chainIds: number[]; signers?: SignerCascade; workflow?: BookBinding; }
 export interface PrepareStepData { chains: Record<string, { salt: Hex32; predictedAddress: Hex; initcodeHash: Hex32; notes: string[] }> }
 export const PrepareStepRequestSchema = createRequestSchema<PrepareStepRequest>('PrepareStepRequestSchema')(
-  z.object({ contracts: z.array(ContractSourceSchema).min(1), steps: z.array(StepSchema).min(1), stepId: z.string().min(1), chainIds: z.array(z.number().int().positive()).min(1), signers: SignerCascadeSchema.optional() }).superRefine((request, ctx) => {
+  z.object({ contracts: z.array(ContractSourceSchema).min(1), steps: z.array(StepSchema).min(1), stepId: z.string().min(1), chainIds: z.array(z.number().int().positive()).min(1), signers: SignerCascadeSchema.optional(), workflow: BookBindingSchema.optional() }).superRefine((request, ctx) => {
     const plan = DeploymentPlanSchema.safeParse({ schemaVersion: 1, contracts: request.contracts, steps: request.steps, chains: request.chainIds, signers: request.signers ?? {} });
     if (!plan.success) for (const issue of plan.error.issues) ctx.addIssue({ ...issue, path: issue.path });
     if (!request.steps.some((step) => step.id === request.stepId && step.kind === 'deploy')) ctx.addIssue({ code: 'custom', message: 'stepId must name a deploy step', path: ['stepId'] });
@@ -1183,6 +1229,9 @@ export const PointerSuggestionResponseSchema = createApiResponseSchema<PointerSu
 );
 
 export interface CreateRunRequest extends ValidateDeploymentRequest {
+  // Book hashes from the reviewed validation. Launch re-reads every book and
+  // rejects with BOOK_OUT_OF_SYNC if one changed since review.
+  expectedBookHash?: Record<string, string>;
   name?: string;
   idempotencyKey: string;
 }
@@ -1325,6 +1374,8 @@ export const ValidateDeploymentResponseSchema =
       chains: z.record(ChainIdKeySchema, ChainChecklistSchema),
       run: ValidationReportSchema.shape.run,
       frozenCandidates: z.record(z.string(), FrozenInputSchema).optional(),
+      bookResolutions: z.record(ChainIdKeySchema, z.array(z.object({ stepId: z.string().min(1), argPath: z.string().min(1), entry: z.string().min(1), address: AddressSchema, source: z.enum(['local', 'repo']), bookHash: z.string().regex(SHA256_HEX) }).strict())).optional(),
+      bookHashes: z.record(z.string().min(1), z.string().regex(SHA256_HEX)).optional(),
     }),
   );
 
@@ -1338,6 +1389,7 @@ export const StorageSlotChangesRequestSchema =
       chainId: z.number().int().positive(),
       stepId: z.string().min(1),
       baseBlock: z.number().int().nonnegative().optional(),
+      workflow: BookBindingSchema.optional(),
     }).superRefine((request, ctx) => {
       if (!request.plan.chains.includes(request.chainId))
         ctx.addIssue({ code: 'custom', message: 'chainId must be included in plan.chains', path: ['chainId'] });
@@ -1373,6 +1425,7 @@ export const CreateRunRequestSchema = createRequestSchema<CreateRunRequest>(
     rpcSelection: RpcSelectionSchema,
     explorerSelection: DeploymentExplorerSelectionSchema.optional(),
     workflow: WorkflowRunRequestSchema.optional(),
+    expectedBookHash: z.record(z.string().min(1), z.string().regex(SHA256_HEX)).optional(),
     name: z.string().min(1).optional(),
     idempotencyKey: z.string().min(1),
   }),

@@ -6,10 +6,12 @@ import {
   ChevronsRight,
   Rocket,
   Workflow,
+  BookOpen,
 } from 'lucide-react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { useAppDispatch, useAppSelector } from '../store';
 import { setSidebarCollapsed } from '../store/features/app/appSlice';
+import { draftIsActive } from '../store/features/deployments/deployDraftSlice';
 
 function navClass({ isActive }: { isActive: boolean }) {
   return `btn btn-secondary btn-secondary-borderless nav-item${
@@ -20,9 +22,7 @@ function navClass({ isActive }: { isActive: boolean }) {
 export default function Sidebar() {
   const dispatch = useAppDispatch();
   const collapsed = useAppSelector((s) => s.app.sidebarCollapsed);
-  const draftActive = useAppSelector(
-    (s) => s.deployDraft.contracts.length > 0
-  );
+  const draftActive = useAppSelector((s) => draftIsActive(s.deployDraft));
   const unseenCount = useAppSelector((s) => s.deployDraft.unseenIds.length);
   const location = useLocation();
   // '/deploy' is a prefix of '/deployments', so one check covers the wizard,
@@ -40,6 +40,13 @@ export default function Sidebar() {
       to: '/workflows',
       label: 'Workflows',
       Icon: Workflow,
+      badge: 0,
+      forceActive: undefined as boolean | undefined,
+    },
+    {
+      to: '/address-book',
+      label: 'Address book',
+      Icon: BookOpen,
       badge: 0,
       forceActive: undefined as boolean | undefined,
     },

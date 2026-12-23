@@ -5,9 +5,10 @@ import type {
   FrozenInputs,
   ValidationItem,
   ValidationReport,
+  BookResolutions,
 } from '@ignite/api';
 import { sanitizeDisplayText } from '@ignite/api';
-import { Loader2, RefreshCw, Rocket } from 'lucide-react';
+import { ExternalLink, Loader2, RefreshCw, Rocket } from 'lucide-react';
 import { type NavigateFunction, useNavigate } from 'react-router-dom';
 import { ApiError } from '@ignite/api/client';
 import { apiClient } from '../../../store/api/client';
@@ -21,6 +22,7 @@ import {
   setAcknowledgeUninitialized,
   acknowledgeArtifactDrift,
   setWorkflowRunHooks,
+  draftBookBinding,
 } from '../../../store/features/deployments/deployDraftSlice';
 import { runSnapshotReceived } from '../../../store/features/deployments/deploymentsSlice';
 import ValidationChecklist from '../components/ValidationChecklist';
@@ -32,6 +34,8 @@ import { reviewPredictedAddresses } from '../reviewPredictions';
 import { triggerToast } from '../../../store/middleware/toastListener';
 import InstallPluginDialog from '../../../components/plugins/InstallPluginDialog';
 import { selectWorkflowDocument } from '../../../store/features/workflows/workflowsSlice';
+import { explorerAddressUrl } from '../../deployments/explorerLinks';
+import { getRepoName } from '../../../utils/repo';
 
 function validationGreen(report: ValidationReport | null): boolean {
   return Boolean(
@@ -52,7 +56,7 @@ export function bounceOutOfSyncWorkflowRun(
     !(cause instanceof ApiError) ||
     cause.status !== 409 ||
     cause.body.code !== 'WORKFLOW_OUT_OF_SYNC'
-  )
+)
     return false;
   dispatch(
     triggerToast({
@@ -63,6 +67,12 @@ export function bounceOutOfSyncWorkflowRun(
     })
   );
   navigate('/workflows', { replace: true });
+  return true;
+}
+
+function bounceOutOfSyncBook(cause: unknown, dispatch: (action: ReturnType<typeof triggerToast>) => unknown): boolean {
+  if (!(cause instanceof ApiError) || cause.status !== 409 || cause.body.code !== 'BOOK_OUT_OF_SYNC') return false;
+  dispatch(triggerToast({ title: 'Address book changed', description: 'The address book changed after review. Re-validating now.', variant: 'warning', duration: 8000 }));
   return true;
 }
 
@@ -115,6 +125,8 @@ export default function ReviewStep({ plan }: ReviewStepProps) {
       : undefined
   );
   const [report, setReport] = useState<ValidationReport | null>(null);
+  const [bookResolutions, setBookResolutions] = useState<BookResolutions>();
+  const [bookHashes, setBookHashes] = useState<Record<string, string>>();
   const [frozenInputs, setFrozenInputs] = useState<FrozenInputs | undefined>();
   const [loading, setLoading] = useState(false);
   const [launching, setLaunching] = useState(false);
@@ -211,9 +223,13 @@ export default function ReviewStep({ plan }: ReviewStepProps) {
         chains: response.data.chains,
         ...(response.data.run ? { run: response.data.run } : {}),
       });
+      setBookResolutions(response.data.bookResolutions);
+      setBookHashes(response.data.bookHashes);
       setFrozenInputs(response.data.frozenCandidates);
     } catch (cause) {
       setReport(null);
+      setBookResolutions(undefined);
+      setBookHashes(undefined);
       setFrozenInputs(undefined);
       if (bounceOutOfSyncWorkflowRun(cause, dispatch, navigate)) return;
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -247,6 +263,7 @@ export default function ReviewStep({ plan }: ReviewStepProps) {
           idempotencyKey: launchedKey,
           name: draft.name?.trim() || defaultName,
           ...(workflowRequest ? { workflow: workflowRequest } : {}),
+          ...(bookHashes ? { expectedBookHash: bookHashes } : {}),
         },
       });
       if (!('data' in response)) throw new Error(response.message);
@@ -255,6 +272,7 @@ export default function ReviewStep({ plan }: ReviewStepProps) {
       navigate(`/deployments/${response.data.run.id}`, { replace: true });
     } catch (cause) {
       if (bounceOutOfSyncWorkflowRun(cause, dispatch, navigate)) return;
+      if (bounceOutOfSyncBook(cause, dispatch)) { await validate(); return; }
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setLaunching(false);
@@ -331,6 +349,7 @@ export default function ReviewStep({ plan }: ReviewStepProps) {
           }
         />
       </label>
+      {bookResolutions && Object.keys(bookResolutions).length > 0 && <div className="card-milky p-4 grid gap-3"><div><h3 className="font-semibold">Book addresses</h3><p className="text-sm text-muted">These addresses are frozen into the launch plan.</p></div><div className="overflow-x-auto"><table className="w-full text-sm"><thead className="text-left text-muted"><tr><th className="py-1 pr-3">Chain</th><th className="py-1 pr-3">Entry</th><th className="py-1 pr-3">Address</th><th className="py-1 pr-3">Source</th><th className="py-1">Book hash</th></tr></thead><tbody>{Object.entries(bookResolutions).flatMap(([chainId, items]) => items.map((item) => { const href = explorerAddressUrl(chains.find((chain) => chain.chainId === Number(chainId)), [], item.address); return <tr key={`${chainId}-${item.stepId}-${item.argPath}`}><td className="py-1 pr-3">{chainId}</td><td className="py-1 pr-3">{item.entry}</td><td className="py-1 pr-3 mono-data">{item.address}{href && <a href={href} target="_blank" rel="noreferrer" className="btn btn-sm btn-secondary-borderless ml-1" aria-label={`Open ${item.entry} on chain ${chainId} explorer`}><ExternalLink size={12} /></a>}</td><td className="py-1 pr-3">{item.source === 'repo' ? <span className="chip chip-info">from repo book{draft.workflowRef ? ` · ${getRepoName(draft.workflowRef.repoPathOrUrl)}` : ''}</span> : 'local'}</td><td className="py-1 mono-data">{item.bookHash.slice(0, 12)}</td></tr>; }))}</tbody></table></div></div>}
       {draft.workflowRef && (
         <section className="card-milky p-4 grid gap-3">
           <div>
@@ -497,6 +516,7 @@ export default function ReviewStep({ plan }: ReviewStepProps) {
           rpcSelection={rpcSelection}
           frozenInputs={frozenInputs}
           storageResetKey={report}
+          bookBinding={draftBookBinding(draft)}
           onAcknowledge={acknowledge}
           onAcceptArtifactDrift={(drifts) => {
             for (const drift of drifts)

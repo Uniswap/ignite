@@ -3,9 +3,12 @@ import * as Dialog from '@radix-ui/react-dialog';
 import { AlertTriangle, Loader2, Save, X } from 'lucide-react';
 import {
   WorkflowNamePattern,
+  type AddressBookEntry,
   type DeploymentPlan,
+  type WorkflowPromotionBookChoice,
   type WorkflowPromoteData,
   type WorkflowPromoteRequest,
+  type WorkflowPromotionBinding,
   type WorkflowPromotionTarget,
 } from '@ignite/api';
 import { ApiError } from '@ignite/api/client';
@@ -18,10 +21,74 @@ import ConfirmDialog from './ConfirmDialog';
 import { getRepoName } from '../utils/repo';
 import { decodeUrlEncodingForDisplay } from '../utils/displayText';
 
-type PromotionInput = { plan: DeploymentPlan } | { runId: string } | { source: { kind: 'local'; name: string } };
+type PromotionInput =
+  | { plan: DeploymentPlan; workflow?: WorkflowPromotionBinding }
+  | { runId: string }
+  | { source: { kind: 'local'; name: string } };
 
 export const promotionNameValid = (name: string) =>
   WorkflowNamePattern.test(name);
+// Client-side check for "copy under a new name", so bad names fail inline
+// instead of round-tripping as 422s. Returns a message, or undefined if valid.
+export function promotionRenameError(
+  entryName: string,
+  newName: string,
+  referencedEntries: Array<{ name: string; targetEntry?: AddressBookEntry }>,
+  choices: Record<string, WorkflowPromotionBookChoice>
+): string | undefined {
+  if (!newName) return 'Enter a name.';
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(newName))
+    return 'Use lowercase letters, digits and dashes (max 64), starting with a letter or digit.';
+  const repoNames = new Set(
+    referencedEntries.flatMap((entry) =>
+      entry.targetEntry ? [entry.targetEntry.name] : []
+    )
+  );
+  if (repoNames.has(newName))
+    return `The repo book already has an entry named ${newName}.`;
+  if (
+    referencedEntries.some(
+      (entry) => entry.name === newName && !entry.targetEntry
+    )
+  )
+    return `${newName} is already being copied into the repo book.`;
+  const clash = Object.entries(choices).some(
+    ([name, choice]) =>
+      name !== entryName &&
+      choice.action === 'copy-under-new-name' &&
+      choice.name === newName
+  );
+  if (clash) return `Another entry is already being renamed to ${newName}.`;
+  return undefined;
+}
+
+export function promotionEntryAddresses(
+  entry: AddressBookEntry
+): Array<{ chainId: string; address: string }> {
+  return [
+    ...(entry.address ? [{ chainId: 'global', address: entry.address }] : []),
+    ...Object.entries(entry.perChain ?? {}).map(([chainId, address]) => ({
+      chainId,
+      address,
+    })),
+  ];
+}
+
+// Only these conflicts mean the preview no longer matches the target and a
+// refreshed preview resolves them. Any other failure, such as a rollback that
+// left files modified, has to reach the user as an error.
+const STALE_PREVIEW_CODES = new Set([
+  'PROMOTION_PREVIEW_STALE',
+  'PROMOTION_BOOK_CONFLICT',
+  'WORKFLOW_NAME_CONFLICT',
+]);
+export function promotionApplyFailureIsStale(cause: unknown): cause is ApiError {
+  return (
+    cause instanceof ApiError &&
+    cause.status === 409 &&
+    STALE_PREVIEW_CODES.has(String(cause.body.code))
+  );
+}
 
 export function promotionPreviewRequest(
   target: WorkflowPromotionTarget,
@@ -39,6 +106,7 @@ export function promotionApplyRequest(
     tagChoiceBySourceId?: Record<string, string>;
     overwrite?: boolean;
     adopt?: boolean;
+    bookChoices?: Record<string, WorkflowPromotionBookChoice>;
   }
 ): WorkflowPromoteRequest {
   return {
@@ -52,6 +120,9 @@ export function promotionApplyRequest(
       ? { tagChoiceBySourceId: options.tagChoiceBySourceId }
       : {}),
     ...(options.overwrite ? { overwrite: true } : {}),
+    ...(options.bookChoices && Object.keys(options.bookChoices).length
+      ? { bookChoices: options.bookChoices }
+      : {}),
     ...('runId' in input && options.adopt
       ? { adoptRunIds: [input.runId] }
       : {}),
@@ -91,6 +162,9 @@ export default function PromoteWorkflowDialog({
   const [preview, setPreview] =
     useState<Extract<WorkflowPromoteData, { mode: 'preview' }>>();
   const [tagChoices, setTagChoices] = useState<Record<string, string>>({});
+  const [bookChoices, setBookChoices] = useState<
+    Record<string, WorkflowPromotionBookChoice>
+  >({});
   const [adopt, setAdopt] = useState('runId' in input);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
@@ -99,6 +173,7 @@ export default function PromoteWorkflowDialog({
   const resetPreview = () => {
     setPreview(undefined);
     setTagChoices({});
+    setBookChoices({});
     setError(undefined);
   };
   const target: WorkflowPromotionTarget | undefined = promotionNameValid(name)
@@ -115,7 +190,21 @@ export default function PromoteWorkflowDialog({
       (source) =>
         source.error ||
         (source.tagChoices.length > 1 && !tagChoices[source.sourceId])
-    );
+    ) ||
+    preview.referencedEntries.some((entry) => {
+      const choice = bookChoices[entry.name];
+      if (!entry.conflict) return false;
+      if (!choice) return true;
+      return (
+        choice.action === 'copy-under-new-name' &&
+        promotionRenameError(
+          entry.name,
+          choice.name,
+          preview.referencedEntries,
+          bookChoices
+        ) !== undefined
+      );
+    });
 
   const requestPreview = async () => {
     if (!target) return;
@@ -128,6 +217,7 @@ export default function PromoteWorkflowDialog({
       if (!('data' in response) || response.data.mode !== 'preview')
         throw new Error('Invalid promotion preview response');
       setPreview(response.data);
+      setBookChoices({});
       setTagChoices(
         Object.fromEntries(
           response.data.sources.flatMap((source) =>
@@ -154,31 +244,37 @@ export default function PromoteWorkflowDialog({
     setError(undefined);
     try {
       const response = await apiClient.request('promoteWorkflow', {
-        body: promotionApplyRequest(
-          target,
-          input,
-          preview.previewId,
-          { hooks, tagChoiceBySourceId: tagChoices, overwrite, adopt }
-        ),
+        body: promotionApplyRequest(target, input, preview.previewId, {
+          hooks,
+          tagChoiceBySourceId: tagChoices,
+          bookChoices,
+          overwrite,
+          adopt,
+        }),
       });
       if (!('data' in response) || response.data.mode !== 'apply')
         throw new Error('Invalid promotion apply response');
       dispatch(
         triggerToast({
           title: 'Workflow saved',
-          description: target.kind === 'local' ? `${name}.json was saved locally.` : `${name}.json was written to ${getRepoName(target.repoPathOrUrl)}.`,
+          description:
+            target.kind === 'local'
+              ? `${name}.json was saved locally.`
+              : `${name}.json was written to ${getRepoName(target.repoPathOrUrl)}.`,
           variant: 'success',
         })
       );
       onOpenChange(false);
       onPromoted(target);
     } catch (cause) {
-      if (cause instanceof ApiError && cause.status === 409) {
+      if (promotionApplyFailureIsStale(cause)) {
         dispatch(
           triggerToast({
             title: 'Promotion preview is stale',
             description:
-              'Repository state changed. Review the refreshed preview before applying.',
+              cause.body.code === 'PROMOTION_BOOK_CONFLICT'
+                ? 'The target address book changed. Review the refreshed entries before applying.'
+                : 'Repository state changed. Review the refreshed preview before applying.',
             variant: 'warning',
             duration: 7000,
           })
@@ -231,8 +327,26 @@ export default function PromoteWorkflowDialog({
               <div className="grid gap-1">
                 <span className="eyebrow">Save location</span>
                 <div className="flex gap-2">
-                  <button type="button" className={`btn ${targetKind === 'repo' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => { setTargetKind('repo'); resetPreview(); }}>Repository</button>
-                  <button type="button" className={`btn ${targetKind === 'local' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => { setTargetKind('local'); resetPreview(); }}>Local</button>
+                  <button
+                    type="button"
+                    className={`btn ${targetKind === 'repo' ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => {
+                      setTargetKind('repo');
+                      resetPreview();
+                    }}
+                  >
+                    Repository
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn ${targetKind === 'local' ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => {
+                      setTargetKind('local');
+                      resetPreview();
+                    }}
+                  >
+                    Local
+                  </button>
                 </div>
               </div>
               {targetKind === 'repo' && (
@@ -360,6 +474,171 @@ export default function PromoteWorkflowDialog({
                       </div>
                     ))}
                   </div>
+                  {preview.referencedEntries.length > 0 && (
+                    <section className="grid gap-2">
+                      <h3 className="font-semibold">
+                        Referenced address book entries
+                      </h3>
+                      <div className="glass-list">
+                        {preview.referencedEntries.map((entry) => {
+                          const choice = bookChoices[entry.name];
+                          return (
+                            <div
+                              key={entry.name}
+                              className="list-row grid gap-2"
+                            >
+                              <div className="flex items-center gap-2">
+                                <span className="font-medium mono-data flex-1">
+                                  {entry.name}
+                                </span>
+                                <span className="chip">
+                                  {entry.source === 'repo'
+                                    ? 'repo book'
+                                    : 'local book'}
+                                </span>
+                                {entry.conflict && (
+                                  <span className="chip chip-warn">
+                                    address conflict
+                                  </span>
+                                )}
+                              </div>
+                              {Object.entries(entry.resolutions).map(
+                                ([chainId, address]) => (
+                                  <div
+                                    key={chainId}
+                                    className="text-xs mono-data text-muted"
+                                  >
+                                    Chain {chainId}: {address}
+                                  </div>
+                                )
+                              )}
+                              {entry.promotedUses?.map((use) => (
+                                <div
+                                  key={`${use.stepId}:${use.argPath}`}
+                                  className="grid gap-1 text-xs"
+                                >
+                                  <span className="mono-data">
+                                    {use.stepId} {use.argPath}
+                                  </span>
+                                  {Object.entries(use.chains).map(
+                                    ([chainId, behavior]) => (
+                                      <span
+                                        key={chainId}
+                                        className="mono-data text-muted"
+                                      >
+                                        Chain {chainId}:{' '}
+                                        {behavior.behavior === 'pointer'
+                                          ? 'book pointer'
+                                          : 'kept literal'}{' '}
+                                        {behavior.address}
+                                      </span>
+                                    )
+                                  )}
+                                </div>
+                              ))}
+                              {entry.targetEntry && (
+                                <div className="grid gap-1 text-xs">
+                                  <span>Repo target addresses:</span>
+                                  {promotionEntryAddresses(
+                                    entry.targetEntry
+                                  ).map(({ chainId, address }) => (
+                                    <span
+                                      key={chainId}
+                                      className="mono-data text-muted"
+                                    >
+                                      {chainId === 'global'
+                                        ? 'Global'
+                                        : `Chain ${chainId}`}
+                                      : {address}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                              {entry.conflict && (
+                                <div className="grid gap-2">
+                                  <label className="flex items-start gap-2 text-sm">
+                                    <input
+                                      type="radio"
+                                      name={`book-${entry.name}`}
+                                      checked={choice?.action === 'keep-repo'}
+                                      onChange={() =>
+                                        setBookChoices((current) => ({
+                                          ...current,
+                                          [entry.name]: { action: 'keep-repo' },
+                                        }))
+                                      }
+                                    />
+                                    <span>
+                                      Keep the repo entry. The promoted pointer
+                                      will retarget to the repo address shown
+                                      above.
+                                    </span>
+                                  </label>
+                                  <label className="flex items-start gap-2 text-sm">
+                                    <input
+                                      type="radio"
+                                      name={`book-${entry.name}`}
+                                      checked={
+                                        choice?.action === 'copy-under-new-name'
+                                      }
+                                      onChange={() =>
+                                        setBookChoices((current) => ({
+                                          ...current,
+                                          [entry.name]: {
+                                            action: 'copy-under-new-name',
+                                            name: `${entry.name}-2`,
+                                          },
+                                        }))
+                                      }
+                                    />
+                                    <span>
+                                      Copy this entry and rewrite the promoted
+                                      pointer.
+                                    </span>
+                                  </label>
+                                  {choice?.action === 'copy-under-new-name' &&
+                                    (() => {
+                                      const renameError = promotionRenameError(
+                                        entry.name,
+                                        choice.name,
+                                        preview.referencedEntries,
+                                        bookChoices
+                                      );
+                                      return (
+                                        <div className="grid gap-1">
+                                          <input
+                                            className="input-glass mono-data"
+                                            aria-label={`New name for ${entry.name}`}
+                                            value={choice.name}
+                                            onChange={(event) =>
+                                              setBookChoices((current) => ({
+                                                ...current,
+                                                [entry.name]: {
+                                                  action: 'copy-under-new-name',
+                                                  name: event.target.value.toLowerCase(),
+                                                },
+                                              }))
+                                            }
+                                            aria-invalid={
+                                              renameError ? true : undefined
+                                            }
+                                          />
+                                          {renameError && (
+                                            <p className="text-xs text-err">
+                                              {renameError}
+                                            </p>
+                                          )}
+                                        </div>
+                                      );
+                                    })()}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  )}
                 </section>
               )}
               {'runId' in input && preview && targetKind === 'repo' && (

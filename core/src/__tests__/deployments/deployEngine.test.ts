@@ -7,6 +7,7 @@ import { encodeFunctionResult, getContractAddress, keccak256 } from 'viem';
 import type {
   DeploymentPlan,
   DeployStep,
+  Hex,
   PauseReason,
   ResolveAction,
   ResolveLaneRequest,
@@ -843,6 +844,145 @@ describe('DeployEngine', () => {
     ]);
     expect(a.id).toBe(b.id);
     expect((await harness.store.list('p1')).runs).toHaveLength(1);
+  });
+
+  it('rejects address book drift at launch and a re-review freezes the new address', async () => {
+    const firstAddress = '0x1111111111111111111111111111111111111111' as const;
+    const secondAddress = '0x2222222222222222222222222222222222222222' as const;
+    const firstHash = '1'.repeat(64);
+    const secondHash = '2'.repeat(64);
+    let currentAddress: Hex = firstAddress;
+    let currentHash = firstHash;
+    let releaseReview!: () => void; const reviewMayFinish = new Promise<void>((resolve) => { releaseReview = resolve; });
+    let reviewCaptured!: () => void; const reviewDidCapture = new Promise<void>((resolve) => { reviewCaptured = resolve; });
+    const sourcePlan = makePlan({
+      chains: [1],
+      contracts: makePlan().contracts.slice(0, 1),
+      steps: [
+        {
+          id: 'step-1',
+          kind: 'deploy',
+          contractId: 'c1',
+          args: { owner: { $book: { name: 'owner' } } },
+        },
+      ],
+    });
+    const validate = vi.fn(async (_plan, _rpc, options) => {
+      const addressAtRead = currentAddress; const hashAtRead = currentHash;
+      if (!options?.launch) { reviewCaptured(); await reviewMayFinish; }
+      const resolved = globalThis.structuredClone(sourcePlan);
+      resolved.steps[0]!.args = { owner: addressAtRead };
+      const result = validated(resolved);
+      (result.frozen.c1 as { abi: unknown }).abi = [{ type: 'constructor', inputs: [{ name: 'owner', type: 'address' }] }];
+      return {
+        ...result,
+        resolvedPlan: resolved,
+        bookHashes: { local: hashAtRead },
+        bookResolutions: {
+          '1': [
+            {
+              stepId: 'step-1',
+              argPath: 'args.owner',
+              entry: 'owner',
+              address: addressAtRead,
+              source: 'local' as const,
+              bookHash: hashAtRead,
+            },
+          ],
+        },
+      };
+    });
+    const harness = makeEngine({ validate });
+
+    const review = validate(sourcePlan, { '1': 'rpc' }, {});
+    await reviewDidCapture;
+    currentAddress = secondAddress;
+    currentHash = secondHash;
+    await expect(
+      harness.engine.launch({
+        profileId: 'p1',
+        plan: sourcePlan,
+        rpcSelection: { '1': 'rpc' },
+        idempotencyKey: 'stale-book',
+        expectedBookHash: { local: firstHash },
+      })
+    ).rejects.toMatchObject({ code: 'BOOK_OUT_OF_SYNC' });
+    releaseReview();
+    await expect(review).resolves.toMatchObject({ bookHashes: { local: firstHash } });
+    expect(validate).toHaveBeenLastCalledWith(sourcePlan, { '1': 'rpc' }, expect.objectContaining({ launch: true }));
+
+    const run = await harness.engine.launch({
+      profileId: 'p1',
+      plan: sourcePlan,
+      rpcSelection: { '1': 'rpc' },
+      idempotencyKey: 'fresh-book',
+      expectedBookHash: { local: secondHash },
+    });
+    expect(run.plan.steps[0]).toMatchObject({ args: { owner: secondAddress } });
+    // The submitted plan with its pointers is kept so promotion does not have
+    // to reconstruct pointers from the resolved literals.
+    expect(run.bookPlan).toEqual(sourcePlan);
+    expect(run.bookResolutions?.['1']?.[0]).toMatchObject({
+      address: secondAddress,
+      bookHash: secondHash,
+    });
+  });
+
+  it('retries from the frozen literal plan without re-resolving a mutated book', async () => {
+    const frozenAddress = '0x1111111111111111111111111111111111111111' as const;
+    const changedAddress = '0x2222222222222222222222222222222222222222' as const;
+    let bookAddress: Hex = frozenAddress;
+    let sends = 0;
+    const payloads: string[] = [];
+    const sourcePlan = makePlan({
+      chains: [1],
+      contracts: makePlan().contracts.slice(0, 1),
+      steps: [
+        {
+          id: 'step-1',
+          kind: 'deploy',
+          contractId: 'c1',
+          args: { owner: { $book: { name: 'owner' } } },
+        },
+      ],
+    });
+    const validate = vi.fn(async () => {
+      const resolved = globalThis.structuredClone(sourcePlan);
+      resolved.steps[0]!.args = { owner: bookAddress };
+      const result = validated(resolved);
+      (result.frozen.c1 as { abi: unknown }).abi = [{ type: 'constructor', inputs: [{ name: 'owner', type: 'address' }] }];
+      return { ...result, resolvedPlan: resolved, bookHashes: { local: HASH } };
+    });
+    const harness = makeEngine({
+      validate,
+      executeTx: async (args) => {
+        payloads.push(args.data);
+        sends += 1;
+        if (sends === 1) throw new Error('send failed');
+        return { txHash: TX_HASH, ...RECEIPT };
+      },
+    });
+    const run = await harness.engine.launch({
+      profileId: 'p1',
+      plan: sourcePlan,
+      rpcSelection: { '1': 'rpc' },
+      idempotencyKey: 'frozen-retry',
+      expectedBookHash: { local: HASH },
+    });
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.lanes['1'].status === 'paused');
+    bookAddress = changedAddress;
+    const paused = (await harness.engine.get('p1', run.id))!;
+    await harness.engine.resolveLane('p1', run.id, 1, {
+      action: 'retry',
+      attemptId: paused.lanes['1'].pause!.attemptId,
+      commandId: crypto.randomUUID(),
+    });
+    await eventually(async () => (await harness.engine.get('p1', run.id))?.status === 'completed');
+    expect(payloads).toHaveLength(2);
+    expect(payloads[1]).toBe(payloads[0]);
+    expect(payloads[1].toLowerCase()).toContain(frozenAddress.slice(2));
+    expect(payloads[1].toLowerCase()).not.toContain(changedAddress.slice(2));
+    expect(validate).toHaveBeenCalledTimes(1);
   });
 
   it('persists the server-resolved workflow binding and passes its document to validation', async () => {

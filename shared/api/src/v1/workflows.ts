@@ -5,7 +5,8 @@ import { z } from 'zod';
 import { V1_BASE_PATH } from './constants.js';
 import { createApiResponseSchema } from '../utils/schema.js';
 import { JobStartedResponseSchema } from './jobs.js';
-import { DeploymentPlanSchema, type DeploymentPlan } from './deployments.js';
+import { BookPointerSchema, DeploymentPlanSchema, type DeploymentPlan, type Hex } from './deployments.js';
+import { AddressBookEntrySchema, type AddressBookEntry } from './addressBook.js';
 import { PluginVersionInfoSchema, type PluginVersionInfoData } from './plugins/versions.js';
 
 const CHAIN_ID_KEY = /^[1-9]\d*$/;
@@ -63,7 +64,7 @@ export interface WorkflowRequiredPlugin {
 export interface WorkflowOutputs { hooks: string[] }
 export interface WorkflowValueRef { $ref: { kind: 'step'; stepId: string } }
 export type WorkflowLibraryBinding = { kind: 'address'; address: string } | { kind: 'step'; stepId: string };
-export type WorkflowCallTarget = { kind: 'address'; address: string } | { kind: 'step'; stepId: string };
+export type WorkflowCallTarget = { kind: 'address'; address: string } | { kind: 'step'; stepId: string } | { kind: 'book'; name: string };
 export type WorkflowDeployStrategy =
   | { kind: 'create' }
   | { kind: 'create2'; salt: string; saltPerChain?: Record<string, string>; acknowledgeDeployed?: Record<string, { predictedAddress: string; initcodeHash: string }> }
@@ -134,11 +135,17 @@ export interface InstalledWorkflowRecord {
 export interface InstalledWorkflowsFile { schemaVersion: 1; records: InstalledWorkflowRecord[]; quarantinedAt?: string }
 
 export interface WorkflowPromotionSourcePreview { sourceId: string; origin: string; commit: string; tagChoices: string[]; dirty: boolean; error?: string }
+export interface WorkflowPromotionBookUsePreview { stepId: string; argPath: string; chains: Record<string, { behavior: 'pointer'; address: Hex } | { behavior: 'kept-literal'; address: Hex }> }
+export interface WorkflowPromotionBookPreview { name: string; entry: AddressBookEntry; resolutions: Record<string, Hex>; source: 'local' | 'repo'; bookHash: string; targetEntry?: AddressBookEntry; conflict: boolean; promotedUses?: WorkflowPromotionBookUsePreview[] }
+export type WorkflowPromotionBookChoice = { action: 'keep-repo' } | { action: 'copy-under-new-name'; name: string };
+// The workflow a plan-based promotion was drafted from. Book pointers in the
+// plan resolve against that workflow's book, not the profile-local one.
+export interface WorkflowPromotionBinding { repoPathOrUrl: string; local?: true }
 export type WorkflowPromoteRequest =
-  | { mode: 'preview'; target: WorkflowPromotionTarget; plan?: DeploymentPlan; runId?: string; source?: { kind: 'local'; name: string } }
-  | { mode: 'apply'; previewId: string; target: WorkflowPromotionTarget; plan?: DeploymentPlan; runId?: string; source?: { kind: 'local'; name: string }; tagChoiceBySourceId?: Record<string, string>; overwrite?: boolean; hooks: string[]; adoptRunIds?: string[] };
+  | { mode: 'preview'; target: WorkflowPromotionTarget; plan?: DeploymentPlan; runId?: string; source?: { kind: 'local'; name: string }; workflow?: WorkflowPromotionBinding }
+  | { mode: 'apply'; previewId: string; target: WorkflowPromotionTarget; plan?: DeploymentPlan; runId?: string; source?: { kind: 'local'; name: string }; workflow?: WorkflowPromotionBinding; tagChoiceBySourceId?: Record<string, string>; bookChoices?: Record<string, WorkflowPromotionBookChoice>; overwrite?: boolean; hooks: string[]; adoptRunIds?: string[] };
 export type WorkflowPromoteData =
-  | { mode: 'preview'; previewId: string; sources: WorkflowPromotionSourcePreview[]; nameCollision: boolean }
+  | { mode: 'preview'; previewId: string; sources: WorkflowPromotionSourcePreview[]; referencedEntries: WorkflowPromotionBookPreview[]; nameCollision: boolean }
   | { mode: 'apply'; workflow: WorkflowSummary; docHash: string; warnings?: string[] };
 export interface WorkflowCheckUpdatesRequest { repoPathOrUrl: string; name: string }
 export type WorkflowSourceUpdate = {
@@ -238,12 +245,12 @@ function allowedPinUrl(value: string, allowFileUrls: boolean): boolean {
 
 const ChainKeySchema = z.string().regex(CHAIN_ID_KEY);
 const DecimalSchema = z.string().regex(DECIMAL);
-const AddressSchema = z.string().regex(ADDRESS);
+const AddressSchema = z.string().regex(ADDRESS) as z.ZodType<Hex>;
 const Hex32Schema = z.string().regex(HEX32);
 const ValueRefSchema = z.object({ $ref: z.object({ kind: z.literal('step'), stepId: z.string().min(1) }).strict() }).strict() satisfies z.ZodType<WorkflowValueRef>;
 const GasOverridesSchema = z.object({ gasLimit: DecimalSchema.optional(), maxFeePerGas: DecimalSchema.optional(), maxPriorityFeePerGas: DecimalSchema.optional() }).strict() satisfies z.ZodType<WorkflowGasOverrides>;
 const LibraryBindingSchema = z.discriminatedUnion('kind', [z.object({ kind: z.literal('address'), address: AddressSchema }).strict(), z.object({ kind: z.literal('step'), stepId: z.string().min(1) }).strict()]) satisfies z.ZodType<WorkflowLibraryBinding>;
-const CallTargetSchema = z.discriminatedUnion('kind', [z.object({ kind: z.literal('address'), address: AddressSchema }).strict(), z.object({ kind: z.literal('step'), stepId: z.string().min(1) }).strict()]) satisfies z.ZodType<WorkflowCallTarget>;
+const CallTargetSchema = z.discriminatedUnion('kind', [z.object({ kind: z.literal('address'), address: AddressSchema }).strict(), z.object({ kind: z.literal('step'), stepId: z.string().min(1) }).strict(), z.object({ kind: z.literal('book'), name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/) }).strict()]) satisfies z.ZodType<WorkflowCallTarget>;
 const AcknowledgementsSchema = z.record(ChainKeySchema, z.object({ predictedAddress: AddressSchema, initcodeHash: Hex32Schema }).strict());
 const WorkflowDeployStrategySchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('create') }).strict(),
@@ -262,6 +269,10 @@ const WorkflowStepSchema = z.discriminatedUnion('kind', [
   if (step.kind === 'deploy' && step.strategy?.kind === 'plugin') payloadIssue(step.strategy.params, ctx, ['strategy', 'params']);
   const checkRefs = (value: unknown, path: (string | number)[]): void => {
     if (!value || typeof value !== 'object') return;
+    if (!Array.isArray(value) && '$book' in (value as Record<string, unknown>)) {
+      if (!BookPointerSchema.safeParse(value).success) ctx.addIssue({ code: 'custom', message: 'invalid strict $book value', path });
+      return;
+    }
     if (!Array.isArray(value) && '$ref' in (value as Record<string, unknown>)) {
       const parsed = ValueRefSchema.safeParse(value);
       if (!parsed.success) ctx.addIssue({ code: 'custom', message: 'invalid strict $ref value', path });
@@ -343,7 +354,7 @@ const PromotionTargetSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('local'), name: z.string().regex(WorkflowNamePattern) }).strict(),
 ]) satisfies z.ZodType<WorkflowPromotionTarget>;
 const RunIdSchema = z.string().regex(RUN_ID_PATTERN);
-const PromotionSelectionShape = { target: PromotionTargetSchema, plan: DeploymentPlanSchema.optional(), runId: RunIdSchema.optional(), source: z.object({ kind: z.literal('local'), name: z.string().regex(WorkflowNamePattern) }).strict().optional() };
+const PromotionSelectionShape = { target: PromotionTargetSchema, plan: DeploymentPlanSchema.optional(), runId: RunIdSchema.optional(), source: z.object({ kind: z.literal('local'), name: z.string().regex(WorkflowNamePattern) }).strict().optional(), workflow: z.object({ repoPathOrUrl: z.string().min(1), local: z.literal(true).optional() }).strict().optional() };
 const exactlyOnePromotionInput = (value: { plan?: unknown; runId?: string; source?: unknown }, ctx: z.RefinementCtx) => {
   if ([value.plan, value.runId, value.source].filter((input) => input !== undefined).length !== 1) ctx.addIssue({ code: 'custom', message: 'exactly one of plan, runId, or source is required' });
 };
@@ -351,15 +362,18 @@ const PromotionPreviewRequestSchema = z.object({ mode: z.literal('preview'), ...
 const PromotionApplyRequestSchema = z.object({
   mode: z.literal('apply'), previewId: z.string().min(1), ...PromotionSelectionShape,
   tagChoiceBySourceId: z.record(z.string().min(1), z.string().min(1)).optional(), overwrite: z.boolean().optional(),
+  bookChoices: z.record(z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/), z.discriminatedUnion('action', [z.object({ action: z.literal('keep-repo') }).strict(), z.object({ action: z.literal('copy-under-new-name'), name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/) }).strict()])).optional(),
   hooks: z.array(z.string().min(1)).max(16), adoptRunIds: z.array(RunIdSchema).max(64).optional(),
 }).strict().superRefine(exactlyOnePromotionInput).superRefine((request, ctx) => {
   if (new Set(request.hooks).size !== request.hooks.length) ctx.addIssue({ code: 'custom', message: 'hooks must be unique', path: ['hooks'] });
 });
 export const WorkflowPromoteRequestSchema = z.discriminatedUnion('mode', [PromotionPreviewRequestSchema, PromotionApplyRequestSchema]) as z.ZodType<WorkflowPromoteRequest>;
 const PromotionSourcePreviewSchema = z.object({ sourceId: z.string().min(1), origin: z.string(), commit: z.string(), tagChoices: z.array(z.string()), dirty: z.boolean(), error: z.string().optional() }).strict();
+const PromotionBookUseSchema = z.object({ stepId: z.string().min(1), argPath: z.string().min(1), chains: z.record(ChainKeySchema, z.discriminatedUnion('behavior', [z.object({ behavior: z.literal('pointer'), address: AddressSchema }).strict(), z.object({ behavior: z.literal('kept-literal'), address: AddressSchema }).strict()])) }).strict();
+const PromotionBookPreviewSchema = z.object({ name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/), entry: AddressBookEntrySchema, resolutions: z.record(ChainKeySchema, AddressSchema), source: z.enum(['local', 'repo']), bookHash: z.string().regex(SHA256_HEX), targetEntry: AddressBookEntrySchema.optional(), conflict: z.boolean(), promotedUses: z.array(PromotionBookUseSchema).optional() }).strict();
 export const WorkflowPromoteResponseSchema = createApiResponseSchema<WorkflowPromoteData>('WorkflowPromoteResponseSchema')(
   z.discriminatedUnion('mode', [
-    z.object({ mode: z.literal('preview'), previewId: z.string().min(1), sources: z.array(PromotionSourcePreviewSchema), nameCollision: z.boolean() }).strict(),
+    z.object({ mode: z.literal('preview'), previewId: z.string().min(1), sources: z.array(PromotionSourcePreviewSchema), referencedEntries: z.array(PromotionBookPreviewSchema), nameCollision: z.boolean() }).strict(),
     z.object({ mode: z.literal('apply'), workflow: WorkflowSummarySchema, docHash: z.string().regex(SHA256_HEX), warnings: z.array(z.string().min(1)).max(64).optional() }).strict(),
   ]),
 );

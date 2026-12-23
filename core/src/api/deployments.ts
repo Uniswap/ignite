@@ -32,7 +32,7 @@ import {
   buildRuntimeCode,
   predictPlanAddresses,
 } from '../deployments/schedule.js';
-import { dynamicDeterministicStepIds, mergeArgs, mergeCallTarget, mergeLibraries, validateDependencies } from '../deployments/resolver.js';
+import { dynamicDeterministicStepIds, mergeArgs, mergeCallTarget, mergeLibraries, planWithSteps, stepsWithDependencies, validateDependencies } from '../deployments/resolver.js';
 import { ArtifactFreezeService } from '../deployments/ArtifactFreezeService.js';
 import { DeploymentTypeService } from '../deployments/DeploymentTypeService.js';
 import { renderArtifact } from '../deployments/artifact.js';
@@ -46,6 +46,7 @@ import { WorkflowHttpError, readWorkflowDocument } from './workflows.js';
 import { InstalledWorkflowStore } from '../workflows/InstalledWorkflowStore.js';
 import { LocalWorkflowStore } from '../workflows/LocalWorkflowStore.js';
 import { storageSlotChanges } from '../deployments/validation.js';
+import { resolveBookPointers } from '../addressBook/BookResolver.js';
 import { lookupEventSignature } from '../deployments/eventSignatures.js';
 
 type ProfileSource = { getCurrentProfile(): string };
@@ -62,11 +63,13 @@ export interface DeploymentHandlerDeps {
         rpc: ValidateDeploymentRequest['rpcSelection'],
         opts?: {
           profileId?: string;
+          launch?: boolean;
           explorerSelection?: Record<string, string[]>;
           workflow?: { document: WorkflowDocument; binding: WorkflowRunBinding };
         }
-      ) => Promise<{ report: ValidateDeploymentData; frozen: unknown }>;
+        ) => Promise<{ report: ValidateDeploymentData; frozen: unknown; bookResolutions?: ValidateDeploymentData['bookResolutions']; bookHashes?: ValidateDeploymentData['bookHashes'] }>;
   getRun: (profileId: string, runId: string) => Promise<RunRecord | undefined>;
+  findRunByIdempotencyKey: (profileId: string, idempotencyKey: string) => Promise<RunRecord | undefined>;
   listVerifications: (
     profileId: string,
     runId: string
@@ -88,8 +91,9 @@ export interface DeploymentHandlerDeps {
     chainId: number,
     stepId: string,
     baseBlock?: number,
-    opts?: { profileId?: string },
+    opts?: { profileId?: string; bookBinding?: StorageSlotChangesRequest['workflow'] },
   ) => Promise<StorageSlotChangesData>;
+  resolveBookPointers: typeof resolveBookPointers;
   lookupEventSignature: (topic0: EventSignatureQuery['topic0']) => Promise<string | undefined>;
 }
 
@@ -112,6 +116,11 @@ export function createDeploymentHandlers(
     getRun:
       deps?.getRun ??
       ((profileId, runId) => DeployEngine.getInstance().get(profileId, runId)),
+    findRunByIdempotencyKey:
+      deps?.findRunByIdempotencyKey ??
+      (deps?.engine
+        ? async () => undefined
+        : (profileId, idempotencyKey) => DeployEngine.getInstance().findByIdempotencyKey(profileId, idempotencyKey)),
     listRuns:
       deps?.listRuns ??
       ((profileId) => DeployEngine.getInstance().list(profileId)),
@@ -134,6 +143,7 @@ export function createDeploymentHandlers(
       ((plan, rpcSelection, chainId, stepId, baseBlock, opts) =>
         storageSlotChanges(plan, rpcSelection, chainId, stepId, baseBlock, opts)),
     lookupEventSignature: deps?.lookupEventSignature ?? lookupEventSignature,
+    resolveBookPointers: deps?.resolveBookPointers ?? resolveBookPointers,
   };
   const profileId = async () =>
     (await d.getProfileManager()).getCurrentProfile();
@@ -159,6 +169,8 @@ export function createDeploymentHandlers(
           : error.code === ErrorCodes.STALE_RESOLVE ||
               error.code === ErrorCodes.DEPLOYMENT_STORAGE_TRACE_BUSY
               ? 409
+              : error.code === 'BOOK_OUT_OF_SYNC'
+                ? 409
               : 400;
       return reply
         .status(status)
@@ -228,6 +240,8 @@ export function createDeploymentHandlers(
               frozenCandidates:
                 result.frozen as ValidateDeploymentData['frozenCandidates'],
               ...(result.report.run ? { run: result.report.run } : {}),
+              ...(result.bookResolutions ? { bookResolutions: result.bookResolutions } : {}),
+              ...(result.bookHashes ? { bookHashes: result.bookHashes } : {}),
             },
           });
       } catch (error) {
@@ -254,7 +268,7 @@ export function createDeploymentHandlers(
           body.chainId,
           body.stepId,
           body.baseBlock,
-          { profileId: await profileId() },
+          { profileId: await profileId(), ...(body.workflow ? { bookBinding: body.workflow } : {}) },
         );
         return reply.status(200).send({ data });
       } catch (error) {
@@ -289,8 +303,7 @@ export function createDeploymentHandlers(
             'stepId must name a deploy step',
             'POINTER_NOT_CONCRETE'
           );
-        const step = candidate;
-        const plan = {
+        const draftPlan = {
           schemaVersion: 1 as const,
           contracts: body.contracts,
           steps: body.steps,
@@ -298,21 +311,32 @@ export function createDeploymentHandlers(
           signers: body.signers ?? {},
         };
         try {
-          validateDependencies(plan);
+          validateDependencies(draftPlan);
         } catch (error) {
-          throw mapPreparePointerError(error, plan);
+          throw mapPreparePointerError(error, draftPlan);
         }
         for (const chainId of body.chainIds) {
-          if (dynamicDeterministicStepIds(plan, chainId).has(step.id))
+          if (dynamicDeterministicStepIds(draftPlan, chainId).has(candidate.id))
             throw new IgniteError(
-              `Salt for ${step.id} is mined during the run on chain ${chainId}`,
+              `Salt for ${candidate.id} is mined during the run on chain ${chainId}`,
               'POINTER_NOT_CONCRETE',
-              { stepId: step.id, chainId }
+              { stepId: candidate.id, chainId }
             );
         }
         // Freezing the submitted context is deliberately server-authoritative;
         // resolving only a client-provided address map would bypass §3 rules.
-        const frozen = await d.freezeInputs(await profileId(), body.contracts);
+        const profile = await profileId();
+        const frozen = await d.freezeInputs(profile, body.contracts);
+        // $book pointers resolve against the bound workflow's book, the same
+        // way validation resolves them, before any argument is encoded. Only
+        // this step and the steps it points at are resolved and predicted, so
+        // an unresolved entry elsewhere in the draft does not block it.
+        const scoped = planWithSteps(
+          draftPlan,
+          stepsWithDependencies(draftPlan, [candidate.id], body.chainIds)
+        );
+        const plan = (await d.resolveBookPointers(scoped, frozen, profile, body.workflow)).plan;
+        const step = plan.steps.find((item) => item.id === candidate.id) as typeof candidate;
         const input = frozen[step.contractId];
         if (!input)
           throw new IgniteError(
@@ -419,6 +443,8 @@ export function createDeploymentHandlers(
     ): Promise<IApiResponse<CreateRunData>> => {
       try {
         const currentProfileId = await profileId();
+        const existing = await d.findRunByIdempotencyKey(currentProfileId, request.body.idempotencyKey);
+        if (existing) return reply.status(200).send({ data: { run: existing } });
         const workflow = await workflowContext(currentProfileId, request.body.workflow, request.body.plan);
         const run = await engine().launch({
           profileId: currentProfileId,
@@ -427,6 +453,7 @@ export function createDeploymentHandlers(
           explorerSelection: request.body.explorerSelection,
           name: request.body.name,
           idempotencyKey: request.body.idempotencyKey,
+          expectedBookHash: request.body.expectedBookHash,
           ...(workflow ? { workflow: workflow.binding, workflowDocument: workflow.document } : {}),
         });
         return reply.status(200).send({ data: { run } });

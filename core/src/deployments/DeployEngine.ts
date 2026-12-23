@@ -104,7 +104,7 @@ export interface DeployEngineDeps {
   validate: (
     plan: DeploymentPlan,
     rpc: RpcSelection,
-    deps?: { profileId?: string; explorerSelection?: Record<string, string[]>; workflow?: { document: WorkflowDocument; binding: WorkflowRunBinding } }
+    deps?: { profileId?: string; launch?: boolean; explorerSelection?: Record<string, string[]>; workflow?: { document: WorkflowDocument; binding: WorkflowRunBinding } }
   ) => ReturnType<typeof validatePlan>;
   writeArtifact: (run: RunRecord) => Promise<unknown>;
   getReceipt: (url: string, hash: Hex) => Promise<Receipt | undefined>;
@@ -237,6 +237,7 @@ export class DeployEngine {
     idempotencyKey: string;
     workflow?: WorkflowRunBinding;
     workflowDocument?: WorkflowDocument;
+    expectedBookHash?: Record<string, string>;
   }): Promise<RunRecord> {
     return this.queued(this.launches, args.profileId, async () => {
       const existing = await this.deps.runStore.findByIdempotencyKey(
@@ -246,9 +247,14 @@ export class DeployEngine {
       if (existing) return existing;
       const validated = await this.deps.validate(args.plan, args.rpcSelection, {
         profileId: args.profileId,
+        launch: true,
         explorerSelection: args.explorerSelection,
         ...(args.workflow && args.workflowDocument ? { workflow: { binding: args.workflow, document: args.workflowDocument } } : {}),
       });
+      for (const [source, currentHash] of Object.entries(validated.bookHashes ?? {})) {
+        if (args.expectedBookHash?.[source] !== currentHash)
+          throw new IgniteError('Address book changed since review', 'BOOK_OUT_OF_SYNC', { source, expected: args.expectedBookHash?.[source], actual: currentHash });
+      }
       if (
         Object.values(validated.report.chains).some((checklist) =>
           Object.values(checklist).some((item) => item.blocking && !item.ok)
@@ -268,7 +274,7 @@ export class DeployEngine {
         idempotencyKey: args.idempotencyKey,
         createdAt: now,
         updatedAt: now,
-        plan: globalThis.structuredClone(args.plan),
+        plan: globalThis.structuredClone(validated.resolvedPlan ?? args.plan),
         inputs: validated.frozen,
         ...(Object.keys(validated.contractTypes ?? {}).length ? { contractTypes: globalThis.structuredClone(validated.contractTypes) } : {}),
         rpcSelection: validated.rpcBindings,
@@ -277,6 +283,7 @@ export class DeployEngine {
           : {}),
         validation: validated.report,
         ...(args.workflow ? { workflow: globalThis.structuredClone(args.workflow) } : {}),
+        ...(validated.bookResolutions ? { bookResolutions: globalThis.structuredClone(validated.bookResolutions), bookPlan: globalThis.structuredClone(args.plan) } : {}),
         ...(Object.keys(validated.report.chains).length
           ? { simulationTiers: Object.fromEntries(Object.entries(validated.report.chains).flatMap(([key, checklist]) => {
               const tier = (checklist.simulation?.details as { tier?: 'simulateV1' | 'fork' | 'estimate' } | undefined)?.tier;
@@ -285,9 +292,9 @@ export class DeployEngine {
           : {}),
         status: 'running',
         lanes: Object.fromEntries(
-          args.plan.chains.map((chainId) => [
+          (validated.resolvedPlan ?? args.plan).chains.map((chainId) => [
             String(chainId),
-            makeLane(chainId, args.plan, validated.predicted?.[String(chainId)]),
+            makeLane(chainId, validated.resolvedPlan ?? args.plan, validated.predicted?.[String(chainId)]),
           ])
         ),
       };
@@ -852,6 +859,9 @@ export class DeployEngine {
   async get(profileId: string, runId: string): Promise<RunRecord | undefined> {
     return this.deps.runStore.get(profileId, runId);
   }
+  async findByIdempotencyKey(profileId: string, idempotencyKey: string): Promise<RunRecord | undefined> {
+    return this.deps.runStore.findByIdempotencyKey(profileId, idempotencyKey);
+  }
   async list(profileId: string): Promise<{
     runs: import('@ignite/api').RunSummary[];
     unreadable: string[];
@@ -861,7 +871,7 @@ export class DeployEngine {
   async validatePlan(
     plan: DeploymentPlan,
     rpc: RpcSelection,
-    opts?: { profileId?: string; explorerSelection?: Record<string, string[]>; workflow?: { document: WorkflowDocument; binding: WorkflowRunBinding } }
+    opts?: { profileId?: string; launch?: boolean; explorerSelection?: Record<string, string[]>; workflow?: { document: WorkflowDocument; binding: WorkflowRunBinding } }
   ) {
     return this.deps.validate(plan, rpc, opts);
   }
