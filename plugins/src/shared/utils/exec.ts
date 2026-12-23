@@ -35,6 +35,8 @@ export interface ExecOptions {
   passthrough?: boolean;
   /** Max combined bytes buffered per stream before the command is aborted. */
   maxBuffer?: number;
+  /** Extra environment variables layered over this process's environment. */
+  env?: Record<string, string>;
 }
 
 export async function execCommand(
@@ -53,6 +55,7 @@ export async function execCommand(
       cwd,
       passthrough,
       maxBuffer,
+      options.env,
     );
     return {
       success: true,
@@ -97,11 +100,12 @@ function runSpawned(
   cwd: string,
   passthrough: boolean,
   maxBuffer: number,
+  env: Record<string, string> = {},
 ): Promise<SpawnResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       cwd,
-      env: { ...process.env, PATH: process.env.PATH },
+      env: { ...process.env, ...env, PATH: process.env.PATH },
     });
 
     const stdoutChunks: Buffer[] = [];

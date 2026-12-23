@@ -60,10 +60,7 @@ interface FoundryArtifact {
       userdoc?: any;
     };
     settings?: {
-      optimizer?: {
-        enabled: boolean;
-        runs: number;
-      };
+      optimizer?: SolcOptimizerSettings;
       evmVersion?: string;
       viaIR?: boolean;
       metadata?: {
@@ -99,6 +96,219 @@ export function foundryContractIdentifier(
   const [sourcePath, contractName] = Object.entries(targets ?? {})[0] ?? [];
   if (!sourcePath || !contractName) return null;
   return `${sourcePath}:${contractName}`;
+}
+
+interface FoundryFilesCache {
+  files?: Record<string, { artifacts?: Record<string, Record<string, Record<string, { path?: string }>>> }>;
+}
+
+// Foundry names an artifact Contract.json even when compilation_restrictions
+// route its only build through a non-default profile, so the filename alone
+// cannot name the profile. The files cache records it per artifact path.
+export function foundryCacheProfile(
+  cache: FoundryFilesCache | null | undefined,
+  artifactPath: string,
+  sourcePath: string,
+  contractName: string,
+): string | undefined {
+  const byVersion = cache?.files?.[sourcePath]?.artifacts?.[contractName] ?? {};
+  for (const byProfile of Object.values(byVersion)) {
+    for (const [profile, entry] of Object.entries(byProfile ?? {})) {
+      if (entry?.path && (artifactPath === entry.path || artifactPath.endsWith(`/${entry.path}`))) return profile;
+    }
+  }
+  return undefined;
+}
+
+// Repos with additional_compiler_profiles compile one source under several
+// settings. Naming the artifact's own profile and compiler keeps forge on the
+// settings that produced these bytes; standardJsonSettingsMismatches is the
+// guard that refuses a bundle if it still picks different ones.
+export function foundryVerifyArgs(
+  artifactPath: string,
+  artifact: FoundryArtifact,
+  cache?: FoundryFilesCache | null,
+): string[] | null {
+  const contractIdentifier = foundryContractIdentifier(artifact);
+  const solcVersion = artifact.metadata?.compiler?.version;
+  if (!contractIdentifier || !solcVersion) return null;
+  const [sourcePath, contractName] = contractIdentifier.split(/:(?=[^:]+$)/);
+  const profile =
+    foundryCacheProfile(cache, artifactPath, sourcePath, contractName) ??
+    parseFoundryArtifactVariant(artifactPath, sourcePath, contractName)?.profile;
+  return [
+    "verify-contract",
+    "0x0000000000000000000000000000000000000000",
+    contractIdentifier,
+    "--show-standard-json-input",
+    "--compiler-version",
+    withVersionPrefix(solcVersion),
+    ...(profile ? ["--compilation-profile", profile] : []),
+  ];
+}
+
+type SolcOptimizerSettings = {
+  enabled?: boolean;
+  runs?: number;
+  details?: Record<string, unknown> & { yulDetails?: Record<string, unknown> };
+};
+
+// solc's two optimizer presets, selected by `enabled` and then overridden by
+// any `details`. The metadata records `enabled` only when the resulting
+// components equal one of these presets; otherwise it records the fully
+// expanded `details` and no `enabled` (for example optimizer_details =
+// { yul = false } with the optimizer on). The presets depend on the compiler:
+// the Yul optimizer joined the enabled preset in 0.6.0, and the metadata
+// lists inliner from 0.8.2 and simpleCounterForLoopUncheckedIncrement from
+// 0.8.22 (solc's OptimiserSettings.h and CompilerStack.cpp at those tags).
+function solcOptimizerPreset(enabled: boolean, version: SolcVersion | undefined): Record<string, boolean> {
+  const atLeast = (minor: number, patch: number) =>
+    version === undefined || version[0] > minor || (version[0] === minor && version[1] >= patch);
+  const preset: Record<string, boolean> = {
+    peephole: true,
+    jumpdestRemover: true,
+    orderLiterals: enabled,
+    deduplicate: enabled,
+    cse: enabled,
+    constantOptimizer: enabled,
+    yul: enabled && atLeast(6, 0),
+  };
+  if (atLeast(8, 2)) preset.inliner = enabled;
+  if (atLeast(8, 22)) preset.simpleCounterForLoopUncheckedIncrement = true;
+  return preset;
+}
+
+// [minor, patch] of a 0.x solc version such as "0.8.26+commit.8a97fa7a".
+type SolcVersion = [number, number];
+function parseSolcVersion(version: string | undefined): SolcVersion | undefined {
+  const match = version?.match(/^v?0\.(\d+)\.(\d+)/);
+  return match ? [Number(match[1]), Number(match[2])] : undefined;
+}
+
+// From 0.8.18 the metadata records optimizerSteps as "<steps>:<cleanup>",
+// filling in the version's default cleanup sequence when the configured one
+// has no ':' (so "u" becomes "u:fDnTOcmuO" on 0.8.26). Earlier compilers
+// record the string as given. Defaults from solc's OptimiserSettings.h:
+// fDnTOc in 0.8.18, fDnTOcmu in 0.8.22, fDnTOcmuO in 0.8.26 (unchanged
+// through 0.8.38). A later default change makes the guard refuse, not pass.
+function metadataOptimizerSteps(steps: string, version: SolcVersion | undefined): string {
+  if (steps.includes(":") || version === undefined || version[0] !== 8 || version[1] < 18) return steps;
+  const cleanup = version[1] >= 26 ? "fDnTOcmuO" : version[1] >= 22 ? "fDnTOcmu" : "fDnTOc";
+  return `${steps}:${cleanup}`;
+}
+
+// Compares the optimizer components the bytecode was built with, not the raw
+// keys: the artifact metadata and forge's standard JSON spell the same
+// configuration differently.
+function optimizerSettingsMismatches(
+  expected: SolcOptimizerSettings | undefined,
+  actual: SolcOptimizerSettings | undefined,
+  compilerVersion: string | undefined,
+): Array<[string, unknown, unknown]> {
+  const version = parseSolcVersion(compilerVersion);
+  const actualEnabled = actual?.enabled ?? false;
+  const actualDetails = actual?.details ?? {};
+  const pairs: Array<[string, unknown, unknown]> = [];
+  const expectedDetails = expected?.details;
+  if (expectedDetails === undefined) {
+    const expectedEnabled = expected?.enabled ?? false;
+    pairs.push(["optimizer.enabled", expectedEnabled, actualEnabled]);
+    if (expectedEnabled === actualEnabled) {
+      // Details in the standard JSON must leave the components on the preset
+      // the artifact records.
+      const preset = solcOptimizerPreset(expectedEnabled, version);
+      for (const [key, got] of Object.entries(actualDetails)) {
+        if (typeof got === "boolean" && key in preset) pairs.push([`optimizer.details.${key}`, preset[key], got]);
+      }
+    }
+  } else {
+    // Components the standard JSON leaves unset come from the preset its
+    // `enabled` selects.
+    const preset = solcOptimizerPreset(actualEnabled, version);
+    for (const [key, want] of Object.entries(expectedDetails)) {
+      if (typeof want !== "boolean") continue;
+      const got = actualDetails[key] ?? preset[key];
+      if (got !== undefined) pairs.push([`optimizer.details.${key}`, want, got]);
+    }
+    // solc leaves yulDetails out of the metadata in some configurations, so
+    // only keys both sides set are comparable.
+    for (const [key, raw] of Object.entries(actualDetails.yulDetails ?? {})) {
+      const want = expectedDetails.yulDetails?.[key];
+      const got = key === "optimizerSteps" && typeof raw === "string" ? metadataOptimizerSteps(raw, version) : raw;
+      if (want !== undefined) pairs.push([`optimizer.details.yulDetails.${key}`, want, got]);
+    }
+  }
+  // runs only shapes the bytecode when some optimizer stage beyond the
+  // minimal preset is on.
+  const runsMatter = expectedDetails !== undefined || expected?.enabled === true;
+  pairs.push(["optimizer.runs", runsMatter ? expected?.runs : undefined, runsMatter ? actual?.runs : undefined]);
+  return pairs;
+}
+
+// A bundle built from the wrong settings fails explorer verification with a
+// bytecode mismatch long after the deploy. Refuse one whose optimizer, viaIR,
+// evmVersion or metadata bytecodeHash differ from the artifact's metadata.
+export function standardJsonSettingsMismatches(
+  artifact: FoundryArtifact,
+  standardJsonInput: unknown,
+): string[] {
+  const expected = artifact.metadata?.settings;
+  const actual = (standardJsonInput as { settings?: { optimizer?: SolcOptimizerSettings; evmVersion?: string; viaIR?: boolean; metadata?: { bytecodeHash?: string } } } | null)?.settings;
+  if (!expected) return [];
+  const pairs: Array<[string, unknown, unknown]> = [
+    ...optimizerSettingsMismatches(expected.optimizer, actual?.optimizer, artifact.metadata?.compiler?.version),
+    ["viaIR", expected.viaIR ?? false, actual?.viaIR ?? false],
+    ["evmVersion", expected.evmVersion, expected.evmVersion === undefined ? undefined : actual?.evmVersion],
+    // solc defaults bytecodeHash to ipfs when the setting is absent.
+    ["metadata.bytecodeHash", expected.metadata?.bytecodeHash ?? "ipfs", actual?.metadata?.bytecodeHash ?? "ipfs"],
+  ];
+  return pairs
+    .filter(([, want, got]) => want !== got)
+    .map(([field, want, got]) => `${field}: artifact ${String(want)}, standard JSON ${String(got)}`);
+}
+
+// foundry.toml may interpolate ${VAR} in [etherscan] or [rpc_endpoints] (for
+// example deploy-time API keys). Forge resolves the whole config before
+// printing standard JSON input and aborts on any unset variable, although
+// the bundle never uses those values. Fill each missing one with a
+// placeholder and retry, bounded so a misparse cannot loop.
+const MAX_CONFIG_ENV_PLACEHOLDERS = 16;
+export const CONFIG_ENV_PLACEHOLDER = "ignite-unset-config-placeholder";
+export function missingConfigEnvVar(stderr: string): string | undefined {
+  return stderr.match(/environment variable `([A-Za-z_][A-Za-z0-9_]*)` not found/)?.[1];
+}
+
+export function standardJsonUsesPlaceholder(standardJsonInput: unknown, placeholders: string[]): boolean {
+  return placeholders.length > 0 && JSON.stringify(standardJsonInput).includes(CONFIG_ENV_PLACEHOLDER);
+}
+
+// The first "Error:" line forge prints, without ANSI colors, capped for display.
+export function forgeErrorLine(stderr: string): string | undefined {
+  const line = stderr
+    .replace(/\u001b\[[0-9;]*m/g, "")
+    .split("\n")
+    .map((entry) => entry.trim())
+    .find((entry) => entry.startsWith("Error:"));
+  return line ? line.slice(0, 300) : undefined;
+}
+
+type ExecForge = (args: string[], env: Record<string, string>) => ReturnType<typeof execCommand>;
+const execForge: ExecForge = (args, env) => execCommand("forge", args, "/workspace", { env });
+
+export async function runWithConfigEnvPlaceholders(
+  args: string[],
+  exec: ExecForge = execForge,
+): Promise<{ result: Awaited<ReturnType<typeof execCommand>>; placeholders: string[] }> {
+  const env: Record<string, string> = {};
+  for (let attempt = 0; ; attempt += 1) {
+    const result = await exec(args, env);
+    const placeholders = Object.keys(env);
+    if (result.success || attempt >= MAX_CONFIG_ENV_PLACEHOLDERS) return { result, placeholders };
+    const missing = missingConfigEnvVar(String(result.error?.details?.stderr ?? ""));
+    if (!missing || missing in env) return { result, placeholders };
+    console.warn(`foundry.toml references unset ${missing}; using a placeholder to print standard JSON input`);
+    env[missing] = CONFIG_ENV_PLACEHOLDER;
+  }
 }
 
 export function parseFoundryStandardJsonInput(stdout: string): unknown | null {
@@ -446,26 +656,21 @@ export class FoundryPlugin extends CompilerPlugin {
       const contractIdentifier = foundryContractIdentifier(artifact);
       const solcVersion = artifact.metadata?.compiler?.version;
       const creationCode = artifact.bytecode?.object;
-      if (!contractIdentifier || !solcVersion || !creationCode) {
+      const cacheDir = await this.getFoundryDir("/workspace", "cache_path", "cache");
+      const cache = await readJsonFile<FoundryFilesCache>(foundryFilesCachePath("/workspace", cacheDir));
+      const verifyArgs = foundryVerifyArgs(options.artifactPath, artifact, cache);
+      if (!contractIdentifier || !solcVersion || !creationCode || !verifyArgs) {
         return bundleUnavailable(
           `Artifact does not contain verification bundle metadata: ${options.artifactPath}`,
         );
       }
 
-      const command = await execCommand(
-        "forge",
-        [
-          "verify-contract",
-          "0x0000000000000000000000000000000000000000",
-          contractIdentifier,
-          "--show-standard-json-input",
-        ],
-        "/workspace",
-      );
+      const { result: command, placeholders } = await runWithConfigEnvPlaceholders(verifyArgs);
       if (!command.success) {
+        const forgeError = forgeErrorLine(String(command.error?.details?.stderr ?? ""));
         return bundleUnavailable(
-          `Failed to obtain standard JSON input for ${contractIdentifier}`,
-          command.error?.details,
+          `Failed to obtain standard JSON input for ${contractIdentifier}${forgeError ? ` (${forgeError})` : ""}${placeholders.length ? `; placeholders for ${placeholders.join(", ")}` : ""}`,
+          { ...command.error?.details, ...(placeholders.length ? { placeholders } : {}) },
         );
       }
 
@@ -473,6 +678,20 @@ export class FoundryPlugin extends CompilerPlugin {
       if (!standardJsonInput) {
         return bundleUnavailable(
           `Forge returned invalid standard JSON input for ${contractIdentifier}`,
+        );
+      }
+      // A placeholder may only stand in for config the bundle never reads.
+      if (standardJsonUsesPlaceholder(standardJsonInput, placeholders)) {
+        return bundleUnavailable(
+          `Standard JSON input for ${contractIdentifier} depends on unset environment variables`,
+          { placeholders },
+        );
+      }
+      const mismatches = standardJsonSettingsMismatches(artifact, standardJsonInput);
+      if (mismatches.length > 0) {
+        return bundleUnavailable(
+          `Standard JSON input for ${contractIdentifier} does not match the artifact's compiler settings`,
+          { artifactPath: options.artifactPath, mismatches },
         );
       }
 
@@ -591,6 +810,11 @@ export class FoundryPlugin extends CompilerPlugin {
       };
     }
   }
+}
+
+// The files cache lives under foundry.toml's cache_path, not always under cache/.
+export function foundryFilesCachePath(workspaceRoot: string, cacheDir: string): string {
+  return join(workspaceRoot, cacheDir, "solidity-files-cache.json");
 }
 
 function bundleUnavailable(

@@ -76,6 +76,20 @@ function pinnedReadDeps(checkout: string, operation: 'getArtifactData' | 'getVer
   };
 }
 
+describe('verification bundle errors', () => {
+  it('carries the plugin reason and settings mismatches into the thrown error', async () => {
+    const harness = pinnedReadDeps(os.tmpdir(), 'getVerificationBundle');
+    harness.executor.execute.mockResolvedValueOnce({
+      success: false,
+      error: { code: 'BUNDLE_UNAVAILABLE', message: 'Standard JSON input does not match', details: { mismatches: ['viaIR: artifact true, standard JSON false'] } },
+    } as never);
+    await expect(getCompilerVerificationBundle(harness.deps, { contract, profileId: 'p1' })).rejects.toMatchObject({
+      code: 'BUNDLE_UNAVAILABLE',
+      message: 'Failed to get verification bundle: Standard JSON input does not match; viaIR: artifact true, standard JSON false',
+    });
+  });
+});
+
 describe('continuous pinned compiler reads', () => {
   it('keeps getArtifactData inside the materialization lock until plugin execution finishes', async () => {
     const checkout = await fs.mkdtemp(path.join(os.tmpdir(), 'ignite-artifact-lock-'));
